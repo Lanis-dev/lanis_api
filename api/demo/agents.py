@@ -10,6 +10,28 @@ from . import ACCESS_TOKEN, SCHOOL_ID, USERNAME, dispatch
 DEMO_USER_ID = f"{SCHOOL_ID}:{USERNAME.casefold()}"
 
 
+# The reviewer prompt names an absolute month. Keep this fictional appointment
+# fixed while the ordinary samples continue rolling with the current school week.
+_REVIEW_EXAM_DATE = "2026-12-15"
+_REVIEW_EXAM_EVENT = {
+    "id": "review-exam",
+    "title": "Politik und Wirtschaft – Arbeit",
+    "category": "1",
+    "category_name": "Klausuren",
+    "description": "<p>Die Aufgaben behandeln kommunale Wahlen.</p>",
+    "start": _REVIEW_EXAM_DATE + "T09:40:00",
+    "end": _REVIEW_EXAM_DATE + "T10:40:00",
+    "all_day": False,
+    "properties": {
+        "Fach": "Politik und Wirtschaft",
+        "Klasse": "9C",
+        "Raum": "B204",
+        "Dauer": "60 Minuten",
+        "Lehrkraft": "DEMO-TEACHER",
+    },
+}
+
+
 def is_demo_user(user_id):
     """Recognize only the reserved, canonical reviewer identity."""
     return user_id == DEMO_USER_ID
@@ -76,12 +98,6 @@ async def call_tool(name, args):
         if name == "lanis_submissions":
             for submission in result.get("submissions", []):
                 submission["detail_ref"] = submission["id"]
-        if name == "lanis_exams":
-            return {
-                "success": True,
-                "exams": result.get("exams", []),
-                "exam_count": result.get("exam_count", 0),
-            }
         if name == "lanis_modules":
             from ..agent_mcp import PORTAL_MODULES
 
@@ -98,13 +114,23 @@ async def call_tool(name, args):
             }
         if name == "lanis_messages":
             result["conversations"] = result["conversations"][args.get("offset", 0) :]
+        if name == "lanis_exams":
+            result["exams"].append(
+                {
+                    "course_name": "Politik und Wirtschaft",
+                    "type": "Arbeit",
+                    "date": _REVIEW_EXAM_DATE,
+                    "hours": "3.–4. Stunde",
+                    "duration_label": "60 Minuten",
+                }
+            )
         if name == "lanis_calendar":
             result["events"] = [
                 event
-                for event in result["events"]
+                for event in [*result["events"], _REVIEW_EXAM_EVENT]
                 if event["start"].startswith(str(args["year"]) + "-")
             ]
-            result["count"] = len(result["events"])
+            result["filters"]["year"] = args["year"]
         if name == "lanis_timetable":
             result.pop("exams", None)
             # Schoolwork content has its own permission; never leak it here.
@@ -132,6 +158,8 @@ async def call_tool(name, args):
         "lanis_submission": ("/meinunterricht/submissions/", "detail_ref"),
         "lanis_election": ("/wahlen/", "election_id"),
     }
+    if name == "lanis_calendar_event" and args["event_id"] == _REVIEW_EXAM_EVENT["id"]:
+        return {"success": True, "event": _REVIEW_EXAM_EVENT}
     if name in details:
         prefix, key = details[name]
         result = await sample_request(prefix + quote(args[key], safe=""))

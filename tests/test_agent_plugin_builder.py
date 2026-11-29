@@ -120,6 +120,24 @@ def test_listing_has_review_cases_and_submission_sized_branding():
     assert len(interface["shortDescription"]) <= 30
     assert len(interface["longDescription"]) <= 4000
     assert interface["category"] == "Education & Research"
+    app_import = json.loads((root / "chatgpt-app-submission.json").read_text())
+    translation = settings["publication"]["translations"]["de-DE"]
+    assert (
+        interface["longDescription"]
+        == translation["description"]
+        == app_import["app_info"]["description"]
+    )
+    assert "kostenlos" not in json.dumps(settings, ensure_ascii=False).casefold()
+    for index, case in enumerate(settings["review"]["test_cases"]["positive"]):
+        imported = app_import["test_cases"][index]
+        assert imported["user_prompt"] == case["prompt"]
+        assert imported["tools_triggered"] == case["tools_triggered"]
+        assert imported["expected_output"] == case["expected_behavior"]
+    assert any(
+        case["prompt"] == "When are my December 2026 exams?"
+        and case["tools_triggered"] == "lanis_exams"
+        for case in settings["review"]["test_cases"]["positive"]
+    )
     assert len(settings["review"]["test_cases"]["positive"]) == 5
     assert len(settings["review"]["test_cases"]["negative"]) == 3
     for case in settings["review"]["test_cases"]["positive"]:

@@ -3,8 +3,8 @@
   "schema_version": 1,
   "app_info": {
     "display_name": "Lanis – Schulportal Hessen",
-    "subtitle": "Dein Schulportal im Chat",
-    "description": "Lanis für das Schulportal Hessen verbindet dein Schulportal-Hessen-Konto mit ChatGPT. Sieh Hausaufgaben, Kurse, Stundenplan, Vertretungen, Schultermine und Nachrichten ein. Mit gesonderter Freigabe sind auch persönliche Profildaten, Noten, Fehlzeiten, Videokonferenzlinks und unterstützte Änderungen verfügbar.\n\nWähle in LANIS eingeschränkten, vollen oder benutzerdefinierten Zugriff. Eingeschränkter Zugriff umfasst keine Noten, Fehlzeiten oder Schreibaktionen. Du kannst Berechtigungen jederzeit anpassen oder die Verbindung widerrufen. Stundenplanänderungen sind persönliche, wöchentlich wiederkehrende Anpassungen und ändern nicht den offiziellen Plan.\n\nLANIS ist kostenlos und unabhängig vom Land Hessen und Schulportal Hessen. Voraussetzung ist ein Konto an einer Schule, die Schulportal Hessen nutzt. Verfügbare Funktionen hängen von Schule und Konto ab.",
+    "subtitle": "Aufgaben, Prüfungen und Pläne",
+    "description": "Mit Lanis kannst du in ChatGPT nach deinen Hausaufgaben, Prüfungsterminen, Stundenplänen und Vertretungen fragen. Je nach Schule und Freigabe kannst du auch Schultermine, Nachrichten und Dateien abrufen.\n\nDu verbindest dein Schulportal-Hessen-Konto über Lanis und legst fest, welche Daten ChatGPT abrufen und welche Aktionen es ausführen darf. In den Lanis-Einstellungen kannst du die Freigaben ändern oder die Verbindung trennen. Funktionen wie Noten, Fehlzeiten und persönliche Videokonferenzlinks erfordern gesonderte Berechtigungen.\n\nLanis ist ein unabhängiges Angebot für Personen mit einem berechtigten Zugang zum Schulportal Hessen.",
     "category": "EDUCATION"
   },
   "tools": {
@@ -75,7 +75,7 @@
         "destructiveHint": false
       },
       "justifications": {
-        "read_only_justification": "Retrieves school calendar events for the selected year.",
+        "read_only_justification": "Retrieves school calendar scheduling fields for the selected year.",
         "open_world_justification": "Accesses the external Schulportal service for the connected account’s requested school workflow.",
         "destructive_justification": "Does not delete records or perform irreversible message sending or binding election submission."
       }
@@ -94,12 +94,12 @@
     },
     "lanis_message": {
       "annotations": {
-        "readOnlyHint": true,
+        "readOnlyHint": false,
         "openWorldHint": true,
         "destructiveHint": false
       },
       "justifications": {
-        "read_only_justification": "Reads an already cached conversation without changing its unread status.",
+        "read_only_justification": "With the separate mark-read permission, fetches the conversation and marks it read and otherwise returns cached contents when available.",
         "open_world_justification": "Operates within the connected LANIS account, which represents access to an external school service; the server conservatively declares an open-world boundary.",
         "destructive_justification": "Does not delete records or perform irreversible message sending or binding election submission."
       }
@@ -147,7 +147,7 @@
         "destructiveHint": false
       },
       "justifications": {
-        "read_only_justification": "Retrieves available school calendar views and categories.",
+        "read_only_justification": "Retrieves the default school calendar view reference and category labels.",
         "open_world_justification": "Accesses the external Schulportal service for the connected account’s requested school workflow.",
         "destructive_justification": "Does not delete records or perform irreversible message sending or binding election submission."
       }
@@ -159,7 +159,7 @@
         "destructiveHint": false
       },
       "justifications": {
-        "read_only_justification": "Retrieves the selected school event’s details.",
+        "read_only_justification": "Retrieves one selected school event’s schedule and description in plain text.",
         "open_world_justification": "Accesses the external Schulportal service for the connected account’s requested school workflow.",
         "destructive_justification": "Does not delete records or perform irreversible message sending or binding election submission."
       }
@@ -207,7 +207,7 @@
         "destructiveHint": false
       },
       "justifications": {
-        "read_only_justification": "Retrieves and sorts the user’s structured personal exam schedule.",
+        "read_only_justification": "Retrieves the connected account’s Lerngruppen exam dates, courses, assessment types and supplied timing.",
         "open_world_justification": "Accesses the external Schulportal service for the connected account’s requested school workflow.",
         "destructive_justification": "Does not delete records or perform irreversible message sending or binding election submission."
       }
@@ -483,19 +483,19 @@
       "expected_output_url": null
     },
     {
-      "description": "Nächste Klausur und Inhalte. Vorbereitung: separates Schultestkonto mit schoolwork:read und mindestens einer zukünftigen Klausur mit eingetragenem Thema.",
-      "user_prompt": "Wann ist meine nächste Klausur und was kommt darin vor?",
+      "description": "Persönliche Prüfungstermine im Dezember 2026. Mit dem LANIS-Reviewkonto und schoolwork:read testen.",
+      "user_prompt": "When are my December 2026 exams?",
       "file_attachment_urls": null,
-      "tools_triggered": "lanis_connection, lanis_exams, lanis_courses, lanis_course",
-      "expected_output": "Zuerst die strukturierte persönliche Prüfungsliste mit lanis_exams lesen und den nächsten zukünftigen Termin anhand der Berliner Zeit bestimmen. Ergänzend Kursdetails für eingetragene Themen lesen. Quellen und Abdeckung kenntlich machen; fehlenden Prüfungsstoff ausdrücklich als unbekannt kennzeichnen. Keine Inhalte oder Termine erfinden.",
+      "tools_triggered": "lanis_exams",
+      "expected_output": "Die Arbeit in Politik und Wirtschaft am 15. Dezember 2026 in der 3.–4. Stunde aus Lerngruppen nennen, zusammen mit weiteren passenden Dezemberterminen. Keine Lehrkraftkürzel, internen Kurskennungen oder Rohdaten in der Werkzeugausgabe oder Antwort. Den Kalender nicht zusätzlich abrufen.",
       "expected_output_url": null
     },
     {
-      "description": "Nachrichtenübersicht ohne Lesestatusänderung. Vorbereitung: Testkonto mit Beispielnachrichten und messages:read.",
-      "user_prompt": "Zeig mir meine neuesten Nachrichten.",
+      "description": "Klausurtermine und Details im Schulkalender. Mit dem LANIS-Reviewkonto und calendar:read testen.",
+      "user_prompt": "Wann steht die Arbeit in Politik und Wirtschaft im Dezember 2026 im Schulkalender und was ist das Thema?",
       "file_attachment_urls": null,
-      "tools_triggered": "lanis_messages",
-      "expected_output": "Zurückgegebene Nachrichtenüberschriften auflisten und bei Bedarf weitere Seiten laden. Weder lanis_open_message noch Sende- oder Antwortfunktionen aufrufen. Den Lesestatus nicht verändern.",
+      "tools_triggered": "lanis_calendar, lanis_calendar_event",
+      "expected_output": "Den Schulkalender-Eintrag am 15. Dezember von 09:40 bis 10:40 Uhr nennen und das Thema kommunale Wahlen aus dem ausgewählten Termin lesen. Lehrkraftkürzel, Rohdaten und freie Metadaten fehlen in beiden Werkzeugausgaben. Die Auskunft als Kalendereintrag kennzeichnen.",
       "expected_output_url": null
     },
     {
