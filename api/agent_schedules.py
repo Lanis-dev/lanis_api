@@ -35,11 +35,14 @@ def _event(record, *, detail=False):
             event[key] = value
 
     # Keep structured scheduling facts and omit the portal's teacher/owner
-    # fields, raw copies, and arbitrary metadata, including nested values.
+    # fields and arbitrary metadata, including nested values.
     properties = _fields(
         record.get("properties"), "Fach", "Klasse", "Raum", "Ort", "Dauer"
     )
-    properties.update(_fields(record, "location", "room", "ort", "raum"))
+    location_keys = ("location", "room", "ort", "raum")
+    # The list normalizer stores these scheduling fields in the raw record.
+    properties.update(_fields(record.get("raw"), *location_keys))
+    properties.update(_fields(record, *location_keys))
     if properties:
         event["properties"] = properties
 

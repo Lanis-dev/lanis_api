@@ -1764,6 +1764,7 @@ def test_calendar_tools_project_live_results_without_mutating_cache(environment,
     from unittest.mock import AsyncMock
 
     from api import agent_mcp
+    from schulportal_hessen.applets.kalender.api import _normalize_event_payload
 
     async def scenario():
         monkeypatch.setattr(
@@ -1786,6 +1787,8 @@ def test_calendar_tools_project_live_results_without_mutating_cache(environment,
             "end": "2026-12-08T10:40:00",
             "description": '<p data-teacher="PRIVATE-TEACHER">Quellenanalyse</p>',
             "teacher_code": "PRIVATE-TEACHER",
+            "location": "Building B",
+            "room": {"owner": "PRIVATE-TEACHER"},
             "properties": {
                 "Lehrkraft": "PRIVATE-TEACHER",
                 "Fach": "Geschichte",
@@ -1797,7 +1800,7 @@ def test_calendar_tools_project_live_results_without_mutating_cache(environment,
         }
         upstream = {
             "success": True,
-            "events": [{**portal_event, "raw": portal_event}],
+            "events": _normalize_event_payload([portal_event]),
             "raw": [portal_event],
             "filters": {"year": 2026, "view_id": "school", "key": "PRIVATE-KEY"},
             "groups": [{"teacher": "PRIVATE-TEACHER"}],
@@ -1814,7 +1817,11 @@ def test_calendar_tools_project_live_results_without_mutating_cache(environment,
             "start": "2026-12-08 09:40:00",
             "end": "2026-12-08T10:40:00",
             "properties": {
-                "Fach": "Geschichte", "Klasse": "9C", "Raum": "B204", "Dauer": "60 Minuten"
+                "Fach": "Geschichte",
+                "Klasse": "9C",
+                "Raum": "B204",
+                "Dauer": "60 Minuten",
+                "location": "Building B",
             },
         }
         assert listed == {
