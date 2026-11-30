@@ -163,7 +163,9 @@ Remote MCP publication uses the portal’s **With MCP** path. The ZIP includes
 private app bindings or credentials. See the [publishing preparation guide](agent-publication.md)
 for the exact remaining inputs, review walkthrough and deployment gate.
 
-After the API and UI are deployed, build against the verified public issuer:
+After the API and UI are deployed, configure the local
+`~/.config/lanis/chatgpt-publisher-name` file as described in the publishing
+guide and build against the verified public issuer.
 
 ```sh
 python scripts/build_agent_plugin.py --issuer https://YOUR_PUBLIC_API_ORIGIN --output /tmp/lanis-plugin.zip

@@ -28,16 +28,12 @@ Which modules are available depends on the school and the account.
 - **1.3 Listing.** The package, German translation, JSON import and optional
   English copy describe school workflows and connection controls. Review the
   dashboard draft after upload for old listing text carried over from 0.1.1.
-- **2.1 Publisher.** The manifest still proposes Joan Code. The rejection says
-  the selected verified identity differed from the submitted publisher. Choose
-  who will legally publish LANIS. To publish as Joan Code, complete the
-  applicable verification under that name and select the verified identity in
-  the owning organization. To publish as an individual, select the authorized
-  verified individual and use that exact publisher name in
-  `interface.developerName` before building the upload. Check that the website,
-  support and legal pages make the relationship to the publisher clear. Verify
-  the exact selected name in the portal. Keep identity documents in the
-  verification flow.
+- **2.1 Publisher.** Select the authorized verified individual in the owning
+  OpenAI organization. The builder reads that exact display name from local
+  configuration and writes it to `interface.developerName` in the upload ZIP.
+  The directory displays the selected verified identity. Check that the
+  website, support and legal pages make the publisher relationship clear.
+  Keep identity documents in the verification flow.
 - **4.2 Calendar and exam data.** MCP responses allowlist the fields needed for
   scheduling. Calendar lists include event references, dates, times and
   scheduling facts. The single-event tool adds the selected description as plain
@@ -97,6 +93,11 @@ verification after deployment.
 
 Build against the MCP issuer already associated with the rejected draft.
 The command below uses the original issuer from the LANIS package instructions.
+
+Save the exact publisher name shown in OpenAI as one line in
+`~/.config/lanis/chatgpt-publisher-name` with mode `0600`. Use
+`--developer-name-file` to supply another file outside the checkout. Keep the
+generated upload ZIP outside Git because it contains the publisher name.
 
 ```sh
 python scripts/build_agent_plugin.py \
