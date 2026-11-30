@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "lanis",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Frage in ChatGPT nach Hausaufgaben, Prüfungsterminen, Stundenplänen und Vertretungen aus deinem Schulportal-Hessen-Konto.",
   "extensions": {
     "com.openai": {
