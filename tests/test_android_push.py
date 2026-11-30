@@ -265,3 +265,32 @@ def test_android_delivery_uses_shared_admission_limit(monkeypatch):
     finally:
         notifications._PUSH_SLOTS.release()
     assert sent == []
+
+
+def test_rotation_rolls_back_when_session_expires_during_save(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+
+    monkeypatch.setattr(auth_db, 'DB_PATH', str(tmp_path / 'expiry.db'))
+    monkeypatch.setattr(auth_db, '_lock', asyncio.Lock())
+
+    async def scenario():
+        await auth_db.initialize()
+        token = await auth_db.store_refresh_token('user', '5201', 'Student', 'test-password')
+        session_id = (await auth_db.get_refresh_token(token))['session_id']
+        original = android.android_subscription(TOKEN, BINDING)
+        assert await auth_db.save_push_subscription('user', original, session_id)
+        ticks = iter([datetime.utcnow(), datetime.utcnow() + timedelta(days=365)])
+
+        class Clock(datetime):
+            @classmethod
+            def utcnow(cls):
+                return next(ticks)
+
+        monkeypatch.setattr(auth_db, 'datetime', Clock)
+        assert not await auth_db.save_push_subscription(
+            'user', android.android_subscription(TOKEN+'-rotated', BINDING), session_id,
+            previous_endpoint=original['endpoint'],
+        )
+        assert await auth_db.get_push_subscriptions('user') == [original]
+
+    asyncio.run(scenario())

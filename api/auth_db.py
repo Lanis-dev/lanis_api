@@ -2516,8 +2516,13 @@ async def save_push_subscription(
                     datetime.utcnow(),
                 ),
             )
+            if cursor.rowcount == 0:
+                # Expiry can advance between the precheck and INSERT SELECT.
+                # Restore any registration removed for token rotation.
+                await db.rollback()
+                return False
             await db.commit()
-            return cursor.rowcount > 0
+            return True
 
 
 async def get_push_subscriptions(user_id: str) -> List[Dict[str, Any]]:
