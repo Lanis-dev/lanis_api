@@ -95,7 +95,7 @@ def test_demo_oauth_mcp_scopes_refresh_and_revocation(monkeypatch):
                 "lanis_dsb_substitutions": {},
                 "lanis_calendar": {"year": 2026},
                 "lanis_calendar_views": {},
-                "lanis_calendar_event": {"event_id": "ev1"},
+                "lanis_calendar_event": {"event_id": "review-exam"},
                 "lanis_messages": {},
                 "lanis_message": {"conversation_id": "uq-1"},
                 "lanis_open_message": {"conversation_id": "uq-1"},
@@ -186,6 +186,38 @@ def test_demo_oauth_mcp_scopes_refresh_and_revocation(monkeypatch):
                         "attendance" not in e
                         for e in result["structuredContent"]["entries"]
                     )
+                if name == "lanis_calendar":
+                    output = result["structuredContent"]
+                    assert "raw" not in output
+                    exam = next(
+                        event for event in output["events"] if event["id"] == "review-exam"
+                    )
+                    assert exam["start"] == "2026-12-15T09:40:00"
+                    assert exam["properties"] == {
+                        "Fach": "Politik und Wirtschaft",
+                        "Klasse": "9C",
+                        "Raum": "B204",
+                        "Dauer": "60 Minuten",
+                    }
+                    assert "description" not in exam
+                    assert "DEMO-TEACHER" not in str(result)
+                    assert "Lehrkraft" not in str(result)
+                if name == "lanis_calendar_event":
+                    event = result["structuredContent"]["event"]
+                    assert event["description"] == "Die Aufgaben behandeln kommunale Wahlen."
+                    assert "DEMO-TEACHER" not in str(result)
+                    assert "Lehrkraft" not in str(result)
+                if name == "lanis_exams":
+                    output = result["structuredContent"]
+                    assert output["source"] == "lerngruppen"
+                    assert {
+                        "date": "2026-12-15",
+                        "course_name": "Politik und Wirtschaft",
+                        "type": "Arbeit",
+                        "duration_label": "60 Minuten",
+                        "hours": "3.–4. Stunde",
+                    } in output["exams"]
+                    assert all("course_sys_id" not in exam for exam in output["exams"])
                 if name == "lanis_timetable":
                     assert all(
                         "homework" not in l

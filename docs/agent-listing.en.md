@@ -1,17 +1,22 @@
 # Optional English listing copy
 
-The package uses German by default. This copy is retained for optional English
-localization if the submission portal supports it. No English locale override
-is declared in the package.
+The package uses German by default. Use this copy if the submission portal offers
+English localization.
 
 ## Subtitle
 
-Your school day in chat
+Homework, exams and schedules
 
 ## Description
 
-Lanis for Schulportal Hessen connects your school account to ChatGPT. Check homework, courses, timetables, substitutions, school events and messages. With separately approved permissions, access grades or attendance, complete homework, send messages and manage supported school submissions and elections.
+Ask Lanis in ChatGPT about homework, exam dates, timetables and lesson changes.
+Depending on your school and permissions, you can also look up school events,
+messages and files.
 
-Choose Restricted, Full access or Custom in LANIS. Restricted excludes grades, attendance and writes. Review, reduce or revoke each connection in LANIS settings. Some school modules depend on your school and account. Timetable edits are recurring weekly personal overrides, not one-off changes to the official schedule.
+Connect your Schulportal Hessen account through Lanis and choose what ChatGPT
+can read or change. You can update permissions or disconnect in Lanis settings.
+Features such as grades, attendance and personal video meeting links require
+separate permissions.
 
-LANIS is an unofficial independent interface for Schulportal Hessen. A supported school account and a deployed LANIS backend are required. LANIS is free to use and intended for users with accounts at schools using Schulportal Hessen in Germany.
+Lanis is an independent service for people with authorized access to Schulportal
+Hessen.

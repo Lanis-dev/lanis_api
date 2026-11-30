@@ -10,6 +10,8 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import Field
 from starlette.datastructures import Headers
 
+from .agent_schedules import calendar_event, calendar_views, exam_schedule
+
 Identifier = Annotated[str, Field(min_length=1, max_length=200)]
 Text = Annotated[str, Field(min_length=1, max_length=5000)]
 
@@ -202,18 +204,18 @@ def register_tools(tool, run):
             "timetable:read", lambda auth: get_school_dsb_plan(refresh=False, auth=auth)
         )
 
-    @tool("calendar:read", title="Discover school calendar views")
+    @tool("calendar:read", title="Discover school calendar views", project=calendar_views)
     async def lanis_calendar_views() -> dict[str, Any]:
-        """Schulportal Kalender view and category overview. Use to discover calendars and their view IDs before selecting school events or appointments."""
+        """School calendar category names and IDs and the default view reference."""
         from .api import get_calendar_overview
 
         return await run("calendar:read", lambda auth: get_calendar_overview(auth=auth))
 
-    @tool("calendar:read", title="Read a school calendar event")
+    @tool("calendar:read", title="Read a school calendar event", project=calendar_event)
     async def lanis_calendar_event(
         event_id: Identifier, view_id: Identifier | None = None
     ) -> dict[str, Any]:
-        """Full details of a Schulportal Kalender event: description, date, time and supplied event metadata. Use an event_id from lanis_calendar and its view_id when supplied."""
+        """Read one school calendar event's description and scheduling details. Use an event_id from lanis_calendar and its view_id when supplied."""
         from .api import get_calendar_event
 
         return await run(
@@ -247,29 +249,21 @@ def register_tools(tool, run):
 
     @tool("schoolwork:read", title="Read study groups")
     async def lanis_study_groups() -> dict[str, Any]:
-        """Lerngruppen: the user’s study groups, course membership, teachers and structured exam schedules. Use for subject groups, teaching assignments and scheduled Klassenarbeiten, Klausuren, Lernkontrollen and tests. Returns study groups and their exam records with dates and supplied timing details."""
+        """Lerngruppen: the user’s study groups, course membership, teachers and group exam records. Use for group membership or teaching assignments. Use lanis_exams when only the personal exam schedule is needed."""
         from .api import get_lerngruppen
 
         return await run("schoolwork:read", lambda auth: get_lerngruppen(auth=auth))
 
-    @tool("schoolwork:read", title="Find upcoming exams (Lerngruppen)")
+    @tool(
+        "schoolwork:read",
+        title="Read personal exam schedule (Lerngruppen)",
+        project=exam_schedule,
+    )
     async def lanis_exams() -> dict[str, Any]:
-        """First choice for 'nächste Arbeit', Klausuren, Klassenarbeiten, Lernkontrollen and tests. Reads the dedicated personal exam schedule from Lerngruppen. Returns exam type, subject, date and supplied period/duration details, sorted by school date. Use current Berlin time to select upcoming dates. Describe an empty list as an empty Lerngruppen listing and missing dates as unspecified."""
+        """First choice for personal exam dates, including Klausuren, Klassenarbeiten and Lernkontrollen. Reads the dedicated Lerngruppen schedule and returns the course, assessment type, date and supplied period or duration. Filter to the requested dates and assessment types. Use Berlin time for relative dates, state the source coverage, and leave missing dates unspecified."""
         from .api import get_lerngruppen
 
-        async def read(auth):
-            result = await get_lerngruppen(auth=auth)
-            if not result.get("success"):
-                return result
-            return {
-                "success": True,
-                "source": "lerngruppen",
-                "exams": sorted(
-                    result.get("exams", []), key=lambda exam: exam.get("date") or "9999"
-                ),
-            }
-
-        return await run("schoolwork:read", read)
+        return await run("schoolwork:read", lambda auth: get_lerngruppen(auth=auth))
 
     @tool("grades:read", title="Read course grades")
     async def lanis_grades(course_id: Identifier) -> dict[str, Any]:
