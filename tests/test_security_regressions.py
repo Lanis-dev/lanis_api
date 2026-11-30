@@ -932,3 +932,45 @@ def test_legacy_dot_alias_migration_is_order_independent(
         assert len(await auth_db.get_push_subscriptions("user")) == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("dsb_plan", [False, True])
+def test_shared_plan_delivery_persists_rotation_for_each_provider(
+    monkeypatch, dsb_plan
+):
+    import json
+
+    sent = []
+    subscriptions = [
+        {"endpoint": f"https://fcm.googleapis.com/{index}", "keys": {}}
+        for index in range(13)
+    ]
+    scope = {"mode": "all", "classes": []}
+    monkeypatch.setattr(push, "push_configured", lambda: True)
+
+    async def dispatch(subscription, payload, *, user_id):
+        assert user_id == "user"
+        assert ("DSBmobile" in payload["title"]) == dsb_plan
+        sent.append(subscription["endpoint"])
+
+    monkeypatch.setattr(push, "_dispatch_push", dispatch)
+
+    async def scenario():
+        state = {"entries": {}, "scope": scope}
+        for index in range(13):
+            state, changed = await push._deliver_plan_updates(
+                "user",
+                state,
+                scope,
+                {str(index): ""},
+                {str(index): "New lesson"},
+                subscriptions,
+                dsb=dsb_plan,
+            )
+            assert changed
+            assert state["push_cursor"] == index + 1
+            assert len(sent) == (index + 1) * push.MAX_PUSH_SUBSCRIPTIONS
+            state = json.loads(json.dumps(state))
+        assert set(sent) == {subscription["endpoint"] for subscription in subscriptions}
+
+    asyncio.run(scenario())
