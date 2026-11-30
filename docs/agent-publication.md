@@ -102,6 +102,36 @@ publisher name.
 Package the reviewed source in `plugins/lanis/` after manually verifying live
 OAuth discovery, dynamic registration, issuer and scope shapes. The archive must
 contain only `lanis/plugin.json`, `lanis/mcp.json` and `lanis/assets/icon.png`.
+Create `lanis/mcp.json` in the temporary packaging directory; it is not a
+checked-in source file. Read the verified issuer's OAuth authorization-server
+metadata and protected-resource metadata. Set `mcpServers.lanis.url` to the
+protected-resource metadata's `resource` (the deployed HTTPS `/mcp` endpoint),
+and set `defaultScopes` to the authorization-server metadata's actual
+`scopes_supported` array. Verify that both metadata documents identify the
+intended issuer and that dynamic client registration is supported. Use this
+structure, replacing both placeholders with those verified values:
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "lanis": {
+      "type": "streamable-http",
+      "url": "<verified resource>",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "client": {"mode": "dcr"},
+            "defaultScopes": ["<deployed scope>"]
+          }
+        }
+      }
+    }
+  }
+}
+```
+
 Inspect the manifest in the actual ZIP. Never use fake discovery to create a
 purported production upload.
 

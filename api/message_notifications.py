@@ -480,8 +480,14 @@ def normalize_push_endpoint(endpoint: str) -> str:
         raise ValueError("Invalid Web Push endpoint")
     parsed = urlsplit(endpoint)
     canonical = urlunsplit(("https", parsed.hostname.rstrip(".").lower(), parsed.path or "/", parsed.query, ""))
-    # Match Requests' wire representation (dot segments and unreserved escapes).
-    return requests.Request("GET", canonical).prepare().url
+    # Requests removes literal dot segments before decoding unreserved escapes.
+    # Reach a fixed point so encoded dots and their wire form share one key.
+    for _ in range(3):
+        prepared = requests.Request("GET", canonical).prepare().url
+        if prepared == canonical:
+            return canonical
+        canonical = prepared
+    raise ValueError("Push endpoint has no stable canonical form")
 
 
 def _release_push_slot(user_id):

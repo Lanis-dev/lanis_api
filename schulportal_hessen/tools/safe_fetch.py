@@ -25,8 +25,9 @@ _DNS_SLOTS = threading.BoundedSemaphore(2)
 
 def _resolve(host):
     """Bound caller wait and outstanding libc resolver work separately."""
+    deadline = time.monotonic() + DNS_TIMEOUT_SECONDS
     slots = _DNS_SLOTS
-    if not slots.acquire(blocking=False):
+    if not slots.acquire(timeout=DNS_TIMEOUT_SECONDS):
         raise requests.ConnectionError("Document resolver capacity reached")
     result = queue.Queue(maxsize=1)
 
@@ -47,7 +48,7 @@ def _resolve(host):
         slots.release()
         raise
     try:
-        success, value = result.get(timeout=DNS_TIMEOUT_SECONDS)
+        success, value = result.get(timeout=max(0, deadline - time.monotonic()))
     except queue.Empty as error:
         raise requests.Timeout("Document DNS lookup deadline exceeded") from error
     if not success:

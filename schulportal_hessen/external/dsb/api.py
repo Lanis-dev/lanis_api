@@ -611,7 +611,11 @@ def dsb_get_substitution_plan(
 
         session = _get_dsb_session(self)
         try:
-            response = fetch_document(session, plan_url)
+            token = observation.set(None)
+            try:
+                response = fetch_document(session, plan_url)
+            finally:
+                observation.reset(token)
             response.raise_for_status()
 
             raw_html = _decode_dsb_response(response)

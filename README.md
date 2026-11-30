@@ -283,6 +283,12 @@ Subscriptions, category baselines, delivery rotation and pending retries live in
 
 An upgrade introducing per-login session ownership intentionally removes legacy subscriptions that cannot be safely attributed to a login. The browser must register its existing subscription again; updated frontends do this on authenticated page visits and periodically while visible. Do not retain unowned endpoints or attach them arbitrarily to another session to bypass that migration.
 
+The endpoint-normalization migration merges equivalent URL spellings across
+accounts, retaining the newest registration, and removes invalid endpoints.
+Back up `data/auth.db` before upgrading: rolling back only the application cannot
+restore discarded registrations. Affected devices must register again, or an
+operator must recover the relevant data from the backup.
+
 Push-service acceptance is not a device delivery receipt. Messages are retained by the push service for up to 24 hours while a device is unavailable; time-sensitive plan updates for one hour, and test pushes for ten minutes. The library's default is zero seconds, which discards offline messages. Only explicit push-service 404/410 responses expire a stored endpoint. Temporary network, signing or server configuration failures preserve subscriptions for retry.
 
 Polling remains subject to each account's active time window, interval, unread-message status, class scope and live login session. A newly enabled category first records a baseline. A successful test push does not test these automatic polling conditions. Real push delivery and deployment configuration must be checked separately; regression tests use temporary databases and an isolated simulated push service.

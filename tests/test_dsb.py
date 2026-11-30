@@ -160,3 +160,46 @@ def test_html_detail_discovery_skips_invalid_links_and_preserves_valid_plans(
     assert discovery["html_plan_url"] == expected_html
     assert dsb_get_substitution_plan(client)["success"]
     assert fetched == [expected_html or "https://plans.example/valid.htm"]
+
+
+@pytest.mark.parametrize(
+    "failure", ["timeout", "tls", "forbidden", "server", "success"]
+)
+def test_plan_fetch_isolated_from_portal_observation(monkeypatch, failure):
+    import requests
+
+    from schulportal_hessen.tools.transport import (
+        TransportObservation,
+        observation,
+        observe_request,
+    )
+
+    facts = TransportObservation(fail_fast=True, unavailable=True)
+    reset = observation.set(facts)
+
+    def fetch(*args):
+        assert observation.get() is None
+
+        def send():
+            if failure == "timeout":
+                raise requests.Timeout()
+            if failure == "tls":
+                raise requests.exceptions.SSLError()
+            if failure in {"forbidden", "server"}:
+                response = requests.Response()
+                response.status_code = 403 if failure == "forbidden" else 503
+                raise requests.HTTPError(response=response)
+            return FakeResponse()
+
+        return observe_request(send)
+
+    monkeypatch.setattr("schulportal_hessen.external.dsb.api.fetch_document", fetch)
+    try:
+        result = dsb_get_substitution_plan(
+            FakeClient(), plan_url="https://example.invalid/plan.htm"
+        )
+        assert result["success"] == (failure == "success")
+        assert observation.get() is facts
+        assert facts.unavailable and not facts.security_failure
+    finally:
+        observation.reset(reset)

@@ -135,6 +135,13 @@ miss returns instructions instead of making an upstream request. The separately
 permitted `lanis_open_message` discloses its read-state effect and has
 `readOnlyHint=false`. Restricted therefore cannot silently clear unread reminders.
 
+The WhatsApp agent's confirmed `open_message` action consumes its one-time code
+before contacting Schulportal. Marking the message read, caching its body and
+sending the result are separate operations. If the connection is interrupted,
+the message can be marked read without a cached body or acknowledgment. Inspect
+the current state and request a new confirmation to open it again; the consumed
+code cannot resume the action.
+
 Discovery lists only tools allowed by the current grant. Direct calls also check
 the required scope. Mutating tools have write annotations; file deletion and
 binding elections are marked destructive. Agents are instructed to perform

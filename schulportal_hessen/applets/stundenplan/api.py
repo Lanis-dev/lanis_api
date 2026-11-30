@@ -180,8 +180,7 @@ def _parse_room_plan(tbody: Any) -> List[List[Dict[str, Any]]]:
                 row_span = max(int(cell.get("rowspan", "1") or "1"), 1)
             except (TypeError, ValueError):
                 row_span = 1
-            if row_span > len(rows) - row_index:
-                raise ValueError("Timetable rowspan exceeds remaining rows")
+            row_span = min(row_span, len(rows) - row_index)
             for offset in range(row_span):
                 if row_index + offset < len(occupied):
                     occupied[row_index + offset][actual_day] = True

@@ -378,10 +378,13 @@ def test_timetable_rejects_dimensions_before_allocation(table_id, header, rows):
         parse_timetable_html(bad)
 
 
-def test_timetable_rejects_billion_row_span():
-    html = '<div id="all"><table><tbody><tr><th>Time</th><th>Day</th></tr><tr><td class="VonBis">08:00 - 08:45</td><td rowspan="1000000000"></td></tr></tbody></table></div>'
-    with pytest.raises(ValueError, match="rowspan"):
-        parse_timetable_html(html)
+@pytest.mark.parametrize("span", [2, 1000000000])
+def test_timetable_keeps_other_lessons_with_overlong_row_span(span):
+    html = f'<div id="all"><table><tbody><tr><th>Time</th><th>Monday</th><th>Tuesday</th></tr><tr><td class="VonBis">08:00 - 08:45</td><td rowspan="{span}"><div class="stunde"><b>Malformed</b></div></td><td><div class="stunde"><b>Math</b></div></td></tr></tbody></table></div>'
+    result = parse_timetable_html(html)
+    assert result["success"]
+    assert result["plan_for_all"][0] == []
+    assert result["plan_for_all"][1][0]["name"] == "Math"
 
 
 def test_dsb_rejects_nested_expansion_and_excessive_output():
@@ -859,3 +862,73 @@ def test_stored_push_fragments_are_removed_without_delivery(monkeypatch):
     )
     assert result == {endpoint: "gone"}
     assert deleted == [("user", endpoint)]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/a/%2e%2e/b",
+        "/a/../b",
+        "/a/%2E./b",
+        "/a/%2e/b",
+        "/a/%252e%252e/b",
+        "/a/%2f/b",
+        "/%7e?q=%7e",
+    ],
+)
+def test_push_endpoint_normalization_is_idempotent(path):
+    endpoint = push.normalize_push_endpoint("https://FCM.GOOGLEAPIS.COM.:443" + path)
+    assert push.normalize_push_endpoint(endpoint) == endpoint
+    assert requests.Request("GET", endpoint).prepare().url == endpoint
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_legacy_dot_alias_migration_is_order_independent(
+    tmp_path, monkeypatch, reverse
+):
+    import aiosqlite
+
+    monkeypatch.setattr(auth_db, "DB_PATH", str(tmp_path / "aliases.db"))
+    monkeypatch.setattr(auth_db, "_lock", asyncio.Lock())
+
+    async def scenario():
+        await auth_db.initialize()
+        token = await auth_db.store_refresh_token("user", "school", "user", "password")
+        session = await auth_db.get_refresh_token(token)
+        aliases = [
+            "https://fcm.googleapis.com/a/%2e%2e/b",
+            "https://fcm.googleapis.com/a/../b",
+            "https://fcm.googleapis.com/b",
+        ]
+        rows = [
+            (
+                endpoint,
+                "user",
+                session["session_id"],
+                str(index),
+                "auth",
+                f"2099-01-0{index + 1}",
+            )
+            for index, endpoint in enumerate(aliases)
+        ]
+        if reverse:
+            rows.reverse()
+        async with aiosqlite.connect(auth_db.DB_PATH) as db:
+            await db.executemany(
+                "INSERT INTO push_subscriptions (endpoint,user_id,session_id,p256dh,auth,updated_at) VALUES (?,?,?,?,?,?)",
+                rows,
+            )
+            await db.commit()
+        await auth_db.initialize()
+        await auth_db.initialize()
+        assert await auth_db.get_push_subscriptions("user") == [
+            {"endpoint": aliases[-1], "keys": {"p256dh": "2", "auth": "auth"}}
+        ]
+        assert await auth_db.save_push_subscription(
+            "user",
+            {"endpoint": aliases[0], "keys": {"p256dh": "renewed", "auth": "new"}},
+            session["session_id"],
+        )
+        assert len(await auth_db.get_push_subscriptions("user")) == 1
+
+    asyncio.run(scenario())

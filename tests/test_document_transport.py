@@ -158,7 +158,9 @@ def test_document_guard_rejects_unavailable_module_before_dns(monkeypatch):
 
 
 @pytest.mark.parametrize("redirect", [True, False])
-def test_pinned_document_transport_preserves_password_change_hook(monkeypatch, redirect):
+def test_pinned_document_transport_preserves_password_change_hook(
+    monkeypatch, redirect
+):
     from schulportal_hessen.tools.transport import (
         ObservedSession,
         PasswordChangeObservation,
@@ -167,7 +169,11 @@ def test_pinned_document_transport_preserves_password_change_hook(monkeypatch, r
     )
 
     password_url = "https://start.schulportal.hessen.de/benutzerverwaltung.php?a=userChangePassword"
-    request_url = "https://start.schulportal.hessen.de/meinunterricht.php" if redirect else password_url
+    request_url = (
+        "https://start.schulportal.hessen.de/meinunterricht.php"
+        if redirect
+        else password_url
+    )
     visited = []
 
     def send(adapter, request, **kwargs):
@@ -179,23 +185,70 @@ def test_pinned_document_transport_preserves_password_change_hook(monkeypatch, r
         response._content = b""
         response._content_consumed = True
         if redirect:
-            response.headers["Location"] = "/benutzerverwaltung.php?a=userChangePassword"
+            response.headers["Location"] = (
+                "/benutzerverwaltung.php?a=userChangePassword"
+            )
         return response
 
-    monkeypatch.setattr(safe_fetch, "_resolve", lambda host: [
-        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
-    ])
+    monkeypatch.setattr(
+        safe_fetch,
+        "_resolve",
+        lambda host: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
     signal, facts = PasswordChangeObservation(), TransportObservation()
     signal_token = password_change_observation.set(signal)
     facts_token = observation.set(facts)
     try:
-        with ObservedSession() as session:
-            with pytest.raises(PasswordChangeRequired):
-                safe_fetch.fetch_document(session, request_url)
+        with ObservedSession() as session, pytest.raises(PasswordChangeRequired):
+            safe_fetch.fetch_document(session, request_url)
         assert signal.required and facts.security_failure
         assert not facts.unavailable
         assert visited == [request_url]
     finally:
         observation.reset(facts_token)
         password_change_observation.reset(signal_token)
+
+
+def test_dns_waits_for_brief_slot_contention_within_one_deadline(monkeypatch):
+    slots = threading.BoundedSemaphore(2)
+    slots.acquire()
+    slots.acquire()
+    waiting = threading.Event()
+    monkeypatch.setattr(safe_fetch, "DNS_TIMEOUT_SECONDS", 0.5)
+
+    class Admission:
+        def acquire(self, **kwargs):
+            waiting.set()
+            return slots.acquire(**kwargs)
+
+        def release(self):
+            slots.release()
+
+    monkeypatch.setattr(safe_fetch, "_DNS_SLOTS", Admission())
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **k: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    def free_slot():
+        assert waiting.wait(1)
+        slots.release()
+
+    releaser = threading.Thread(target=free_slot)
+    releaser.start()
+    try:
+        assert safe_fetch.public_https_url("https://plans.example/one") == (
+            "plans.example",
+            ("93.184.216.34",),
+        )
+    finally:
+        releaser.join(timeout=1)
+        slots.release()
+    assert slots.acquire(timeout=1)
+    assert slots.acquire(timeout=1)
