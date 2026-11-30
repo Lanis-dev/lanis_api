@@ -93,6 +93,14 @@ class _DeadlineSocket:
         return io.BufferedReader(_DeadlineReader(raw, self.sock, self.deadline))
 
 
+class _DocumentSession(requests.Session):
+    def resolve_redirects(self, *args, **kwargs):
+        # Session.send prepares Response.next even with redirects disabled.
+        # Its default resolver consumes the body before yielding that request.
+        # Reject redirects ourselves, without reading or following them.
+        return iter(())
+
+
 def validate_document_url(url: str):
     """Check URL syntax without resolving it, also usable during discovery."""
     if not isinstance(url, str) or any(ord(c) <= 32 for c in url) or "\\" in url:
@@ -178,7 +186,7 @@ def _fetch_document(session: requests.Session, url: str) -> requests.Response:
     # Prepare through the authenticated session, but isolate the transport so
     # concurrent applet calls cannot alter its adapters or proxy configuration.
     prepared = session.prepare_request(requests.Request("GET", url))
-    with requests.Session() as transport:
+    with _DocumentSession() as transport:
         transport.trust_env = False
         transport.mount("https://", PinnedAdapter())
         response = transport.send(

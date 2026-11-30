@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import io
 import os
 import socket
 import subprocess
@@ -111,18 +112,54 @@ def test_fetch_pins_checked_address_preserves_tls_host_and_bounds_transport(
     assert connections == [("93.184.216.34", 443)]
 
 
-@pytest.mark.parametrize("status,body", [(302, b""), (200, b"x" * 1025)])
+@pytest.mark.parametrize(
+    "status,body", [(302, b"unread redirect"), (200, b"x" * 1025), (200, b"plan")]
+)
 def test_document_redirect_and_size_limits(monkeypatch, status, body):
     monkeypatch.setattr(
         safe_fetch, "public_https_url", lambda _: ("plans.example", ("93.184.216.34",))
     )
     monkeypatch.setattr(safe_fetch, "MAX_DOCUMENT_BYTES", 1024)
+    sent = []
+
+    class Body(io.BytesIO):
+        def release_conn(self):
+            self.close()
+
+        def read(self, *args, **kwargs):
+            if status == 302:
+                pytest.fail("Redirect body must not be read")
+            return super().read(*args, **kwargs)
+
+    raw = Body(body)
     response = requests.Response()
     response.status_code = status
-    response._content, response._content_consumed = body, True
-    monkeypatch.setattr(requests.Session, "send", lambda *_a, **_k: response)
-    with requests.Session() as session, pytest.raises(ValueError):
-        safe_fetch.fetch_document(session, "https://plans.example/plan")
+    response.raw = raw
+    if status == 302:
+        response.headers["Location"] = "https://127.0.0.1/private"
+
+    def send(adapter, request, **kwargs):
+        sent.append(request.url)
+        response.request = request
+        response.url = request.url
+        return response
+
+    # Keep Session.send real: Requests otherwise consumes redirect bodies while
+    # preparing Response.next, even when allow_redirects=False and stream=True.
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    with requests.Session() as session:
+        if status == 302 or len(body) > 1024:
+            with pytest.raises(ValueError, match="redirects|size limit"):
+                safe_fetch.fetch_document(session, "https://plans.example/plan")
+        else:
+            assert (
+                safe_fetch.fetch_document(session, "https://plans.example/plan").content
+                == body
+            )
+    assert sent == ["https://plans.example/plan"]
+    assert raw.closed
+    if status == 302:
+        assert response._content is False
 
 
 @pytest.mark.parametrize("exhausted", [False, True])
@@ -301,6 +338,9 @@ def test_dsb_authorizes_explicit_and_discovered_plans(monkeypatch):
     )
     assert not dsb.dsb_get_substitution_plan(
         client, plan_url="https://127.0.0.1/private"
+    )["success"]
+    assert not dsb.dsb_get_substitution_plan(
+        client, plan_url="https://plans.example/two"
     )["success"]
     assert calls == []
     assert dsb.dsb_get_substitution_plan(client)["success"]
@@ -523,6 +563,7 @@ def test_deploy_log_setup_failure_keeps_running_server_untouched(tmp_path, failu
             "bash",
             "-euc",
             'lsof() { touch "$PROJECT_DIR/stopped"; echo 999999; }\n'
+            + 'kill() { echo "$*" >> "$PROJECT_DIR/kill-calls"; }\n'
             + ("mktemp() { return 1; }\n" if failure == "mktemp" else "")
             + source[start:end],
         ],
@@ -533,6 +574,7 @@ def test_deploy_log_setup_failure_keeps_running_server_untouched(tmp_path, failu
     )
     assert result.returncode != 0
     assert not (tmp_path / "stopped").exists()
+    assert not (tmp_path / "kill-calls").exists()
     assert not list(target.iterdir())
 
 
