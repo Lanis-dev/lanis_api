@@ -9,9 +9,9 @@ a corrected package.
   positive and three negative review cases, and release notes.
 - `chatgpt-app-submission.json` provides the matching copy and cases for JSON import.
 - `plugins/lanis/assets/icon.png`: canonical red LANIS mark, 512 × 512 PNG.
-- `scripts/build_agent_plugin.py`: verifies live discovery and builds the ZIP.
-- `tests/test_agent_plugin_builder.py`: validates metadata failure paths, archive
-  inventory, icon references and review-case inventory with fake discovery.
+- Packaging scripts have been discontinued; verify discovery and package contents manually.
+- Verify metadata failure paths, archive inventory, icon references and
+  review-case inventory manually; the builder and its tests were discontinued.
 
 The German base listing describes actual capabilities and limitations. User prompts
 use ordinary school questions without requiring a platform name or app mention. The
@@ -29,8 +29,8 @@ Which modules are available depends on the school and the account.
   English copy describe school workflows and connection controls. Review the
   dashboard draft after upload for old listing text carried over from 0.1.1.
 - **2.1 Publisher.** Select the authorized verified individual in the owning
-  OpenAI organization. The builder reads that exact display name from local
-  configuration and writes it to `interface.developerName` in the upload ZIP.
+  OpenAI organization. Set that exact display name as `interface.developerName` in the
+  upload ZIP while packaging manually.
   The directory displays the selected verified identity. Check that the
   website, support and legal pages make the publisher relationship clear.
   Keep identity documents in the verification flow.
@@ -91,25 +91,49 @@ verification after deployment.
 
 ## Build and submit
 
-Build against the MCP issuer already associated with the rejected draft.
-The command below uses the original issuer from the LANIS package instructions.
+Package against the MCP issuer already associated with the rejected draft.
 
 Save the exact publisher name shown in OpenAI as one line in
-`~/.config/lanis/chatgpt-publisher-name` with mode `0600`. Use
-`--developer-name-file` to supply another file outside the checkout. Keep the
-generated upload ZIP outside Git because it contains the publisher name.
+`~/.config/lanis/chatgpt-publisher-name` with mode `0600`, or another private
+file outside the checkout. Copy it into `interface.developerName` only in the
+packaged manifest. Keep the upload ZIP outside Git because it contains the
+publisher name.
 
-```sh
-python scripts/build_agent_plugin.py \
-  --issuer https://lanis-backend.joancode.dev \
-  --output /tmp/lanis-plugin.zip --submission
-python -m zipfile -l /tmp/lanis-plugin.zip
+Package the reviewed source in `plugins/lanis/` after manually verifying live
+OAuth discovery, dynamic registration, issuer and scope shapes. The archive must
+contain only `lanis/plugin.json`, `lanis/mcp.json` and `lanis/assets/icon.png`.
+Create `lanis/mcp.json` in the temporary packaging directory; it is not a
+checked-in source file. Read the verified issuer's OAuth authorization-server
+metadata and protected-resource metadata. Set `mcpServers.lanis.url` to the
+protected-resource metadata's `resource` (the deployed HTTPS `/mcp` endpoint),
+and set `defaultScopes` to the authorization-server metadata's actual
+`scopes_supported` array. Verify that both metadata documents identify the
+intended issuer and that dynamic client registration is supported. Use this
+structure, replacing both placeholders with those verified values:
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "lanis": {
+      "type": "streamable-http",
+      "url": "<verified resource>",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "client": {"mode": "dcr"},
+            "defaultScopes": ["<deployed scope>"]
+          }
+        }
+      }
+    }
+  }
+}
 ```
 
-The archive must contain only `lanis/plugin.json`, `lanis/mcp.json` and
-`lanis/assets/icon.png`. Inspect the manifest in the actual ZIP, not only the
-source. The builder deliberately refuses to package an unreachable or mismatched
-issuer. Never use fake discovery to create a purported production upload.
+Inspect the manifest in the actual ZIP. Never use fake discovery to create a
+purported production upload.
 
 Use the official **With MCP** submission path and existing plugin identity.
 Upload the complete package, select the verified publisher, verify imported

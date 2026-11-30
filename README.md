@@ -6,7 +6,7 @@
 
 Unofficial Python client and REST API integrations for Schulportal Hessen (SPH).
 The PyPI package contains the reusable Python client; the repository also includes
-the optional hosted API server and a terminal UI.
+the optional hosted API server.
 
 The client is actively developed against the portal's web interfaces. Portal
 changes can occasionally require a new package release.
@@ -24,7 +24,6 @@ This monorepo contains the following components:
 
 1. **sph_client** / **schulportal_hessen** contains the reusable Python client
 2. **api** wraps the client in a REST API with caching and additional services
-3. **TUI** contains a terminal interface that is currently not actively maintained
 
 ## Supported Modules:
 
@@ -280,9 +279,15 @@ Web Push requires these environment variables on the API server:
 
 The `pywebpush` dependency is included in `requirements.txt`. Users can configure notification categories, Vertretungsplan class scope, the active window, interval, timezone, and whether message previews contain the sender and subject in **Settings → Benachrichtigungen**.
 
-Subscriptions, category baselines and pending delivery retries live in `data/auth.db`. Normal process restarts preserve them and restart the polling worker. Keep that directory persistent (the supplied Docker Compose file mounts a named volume), use a stable working directory for a service installation, and preserve the `JWT_SECRET`/credential encryption key and VAPID key pair across deployments. Replacing these files or keys is not an ordinary restart.
+Subscriptions, category baselines, delivery rotation and pending retries live in `data/auth.db`. Normal process restarts preserve them and restart the polling worker. Keep that directory persistent (the supplied Docker Compose file mounts a named volume), use a stable working directory for a service installation, and preserve the `JWT_SECRET`/credential encryption key and VAPID key pair across deployments. Replacing these files or keys is not an ordinary restart.
 
 An upgrade introducing per-login session ownership intentionally removes legacy subscriptions that cannot be safely attributed to a login. The browser must register its existing subscription again; updated frontends do this on authenticated page visits and periodically while visible. Do not retain unowned endpoints or attach them arbitrarily to another session to bypass that migration.
+
+The endpoint-normalization migration merges equivalent URL spellings across
+accounts, retaining the newest registration, and removes invalid endpoints.
+Back up `data/auth.db` before upgrading: rolling back only the application cannot
+restore discarded registrations. Affected devices must register again, or an
+operator must recover the relevant data from the backup.
 
 Push-service acceptance is not a device delivery receipt. Messages are retained by the push service for up to 24 hours while a device is unavailable; time-sensitive plan updates for one hour, and test pushes for ten minutes. The library's default is zero seconds, which discards offline messages. Only explicit push-service 404/410 responses expire a stored endpoint. Temporary network, signing or server configuration failures preserve subscriptions for retry.
 
@@ -313,6 +318,19 @@ A systemd service file is provided at `lanis-api.service`:
 
 The script can be run as a regular user. It requests `sudo` only when installing
 or restarting the systemd service.
+
+DSB plan downloads and course-entry reads require DNS resolution and **direct
+outbound HTTPS on port 443** to the portal and authorized plan hosts. These reads
+ignore session and environment proxies (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`)
+so they can connect only to validated public IP addresses. A proxy-only egress
+deployment cannot use these reads, even if login works through its proxy.
+DNS lookups have a five-second caller deadline and bounded outstanding resolver
+work. Response headers and document bodies have a 60-second read deadline applied
+at the socket boundary, including when the server trickles small amounts of data.
+
+The direct-start fallback writes private logs under `.lanis-logs/` in the
+checkout and removes logs older than seven days. Log setup must succeed before
+the running server is stopped.
 
 ### Docker
 
