@@ -1,7 +1,5 @@
 """Provider-neutral MCP tools: small schemas, progressive discovery, explicit recovery."""
 
-from api.observability import observe
-
 import logging
 import time
 from contextvars import ContextVar
@@ -18,8 +16,11 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import Icon, ToolAnnotations
 from pydantic import Field, ValidationError
 
+from api.observability import observe
+
 from . import agent_store as store
 from . import auth_db
+from .agent_schedules import calendar_events
 from .agents import api_url, authenticate, ui_url
 
 logger = logging.getLogger(__name__)
@@ -218,7 +219,7 @@ async def account_modules(auth):
     return methods
 
 
-def tool(scope=None, *, write=False, destructive=False, **kwargs):
+def tool(scope=None, *, write=False, destructive=False, project=None, **kwargs):
     def decorate(fn):
         requirement = TOOL_MODULES[fn.__name__]  # Missing policy fails at startup.
         TOOL_SCOPES[fn.__name__] = scope
@@ -234,12 +235,14 @@ def tool(scope=None, *, write=False, destructive=False, **kwargs):
 
                 bound = signature(fn).bind(*args, **kw)
                 bound.apply_defaults()
-                return await call_tool(fn.__name__, bound.arguments)
-            token = _required_module.set(requirement)
-            try:
-                return await fn(*args, **kw)
-            finally:
-                _required_module.reset(token)
+                result = await call_tool(fn.__name__, bound.arguments)
+            else:
+                token = _required_module.set(requirement)
+                try:
+                    result = await fn(*args, **kw)
+                finally:
+                    _required_module.reset(token)
+            return project(result) if project else result
 
         return mcp.tool(
             annotations=ToolAnnotations(
@@ -514,7 +517,7 @@ async def lanis_substitutions() -> dict[str, Any]:
     )
 
 
-@tool("calendar:read", title="Read school events")
+@tool("calendar:read", title="Read school events", project=calendar_events)
 async def lanis_calendar(
     year: Annotated[
         int,
@@ -525,7 +528,7 @@ async def lanis_calendar(
         ),
     ],
 ) -> dict[str, Any]:
-    """Schulportal Kalender events for a selected year. Use for school events, holidays, appointments and scheduled activities. Filter returned dates for the requested range and preserve event times. Discover calendar views with lanis_calendar_views and expand an event with lanis_calendar_event."""
+    """School calendar schedule for a selected year: titles, dates, times and available scheduling facts. Filter to the requested dates and preserve event times. For the user's own exams, use lanis_exams when available; calendar entries alone do not establish personal exam coverage. Use lanis_calendar_event for a selected event's description."""
     from .api import get_calendar_events
 
     return await run(

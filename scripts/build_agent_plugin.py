@@ -27,6 +27,12 @@ def main():
         "--submission", action="store_true",
         help="Require all review URLs before creating a submission release ZIP.",
     )
+    parser.add_argument(
+        "--developer-name-file",
+        type=Path,
+        default=Path.home() / ".config/lanis/chatgpt-publisher-name",
+        help="File containing the verified OpenAI publisher name (default: %(default)s).",
+    )
     args = parser.parse_args()
     issuer = args.issuer.rstrip("/")
     url = urlsplit(issuer)
@@ -45,6 +51,19 @@ def main():
         parser.error(
             "Use an origin without a path; LANIS metadata routes are at the origin root."
         )
+    try:
+        developer_name = args.developer_name_file.expanduser().read_text(
+            encoding="utf-8"
+        ).strip()
+    except (OSError, UnicodeError):
+        parser.error(
+            "Could not read the verified publisher name from --developer-name-file."
+        )
+    if not 1 <= len(developer_name) <= 80 or not developer_name.isprintable():
+        parser.error(
+            "The verified publisher name must be one line of 1–80 printable characters."
+        )
+
     session = requests.Session()
     # Verify deployed discovery instead of packaging a guessed endpoint.
     response = session.get(
@@ -101,6 +120,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     manifest = json.loads((root / "plugins/lanis/plugin.json").read_text())
     settings = manifest["extensions"]["com.openai"]
+    settings["interface"]["developerName"] = developer_name
     required_urls = {
         "privacy policy": settings["interface"].get("privacyPolicyURL"),
         "terms of service": settings["interface"].get("termsOfServiceURL"),

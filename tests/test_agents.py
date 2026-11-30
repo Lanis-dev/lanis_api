@@ -1720,8 +1720,18 @@ def test_exam_tool_uses_lerngruppen_not_calendar(environment, monkeypatch):
             return_value={
                 "success": True,
                 "exams": [
-                    {"date": "2026-11-10", "type": "Arbeit"},
+                    {
+                        "id": "internal-id",
+                        "course_sys_id": "internal-course-code",
+                        "course_name": "Geschichte",
+                        "date": "2026-12-08",
+                        "type": "Arbeit",
+                        "duration_label": "60 Minuten",
+                        "hours": "1.–2. Stunde",
+                        "teacher": "PRIVATE-TEACHER",
+                    },
                     {"date": "2026-11-05", "type": "Lernkontrolle"},
+                    {"date": None, "type": "Arbeit"},
                 ],
                 "grades": ["must not leak"],
             }
@@ -1732,9 +1742,126 @@ def test_exam_tool_uses_lerngruppen_not_calendar(environment, monkeypatch):
         registered = mcp._tool_manager.get_tool("lanis_exams")
         result = await registered.fn()
         assert result["source"] == "lerngruppen"
-        assert [e["date"] for e in result["exams"]] == ["2026-11-05", "2026-11-10"]
+        assert result["exams"] == [
+            {"date": "2026-11-05", "type": "Lernkontrolle"},
+            {
+                "course_name": "Geschichte",
+                "date": "2026-12-08",
+                "type": "Arbeit",
+                "duration_label": "60 Minuten",
+                "hours": "1.–2. Stunde",
+            },
+            {"date": None, "type": "Arbeit"},
+        ]
         assert "grades" not in result
         calendar.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+def test_calendar_tools_project_live_results_without_mutating_cache(environment, monkeypatch):
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+
+    from api import agent_mcp
+    from schulportal_hessen.applets.kalender.api import _normalize_event_payload
+
+    async def scenario():
+        monkeypatch.setattr(
+            agent_mcp,
+            "identity",
+            AsyncMock(
+                return_value={
+                    "id": "calendar-test",
+                    "user_id": "5201:alice",
+                    "scopes": ["calendar:read"],
+                }
+            ),
+        )
+        portal_event = {
+            "Id": 42,
+            "Category": 1,
+            "allDay": False,
+            "title": "Geschichte-Arbeit",
+            "start": {"date": "2026-12-08 09:40:00", "teacher": "PRIVATE-TEACHER"},
+            "end": "2026-12-08T10:40:00",
+            "description": '<p data-teacher="PRIVATE-TEACHER">Quellenanalyse</p>',
+            "teacher_code": "PRIVATE-TEACHER",
+            "location": "Building B",
+            "room": {"owner": "PRIVATE-TEACHER"},
+            "properties": {
+                "Lehrkraft": "PRIVATE-TEACHER",
+                "Fach": "Geschichte",
+                "Klasse": "9C",
+                "Raum": "B204",
+                "Ort": {"owner": "PRIVATE-TEACHER"},
+                "Dauer": "60 Minuten",
+            },
+        }
+        upstream = {
+            "success": True,
+            "events": _normalize_event_payload([portal_event]),
+            "raw": [portal_event],
+            "filters": {"year": 2026, "view_id": "school", "key": "PRIVATE-KEY"},
+            "groups": [{"teacher": "PRIVATE-TEACHER"}],
+        }
+        original = deepcopy(upstream)
+        events = AsyncMock(return_value=upstream)
+        monkeypatch.setattr(api_module, "get_calendar_events", events)
+        listed = await mcp._tool_manager.get_tool("lanis_calendar").fn(year=2026)
+        schedule = {
+            "id": "42",
+            "category": 1,
+            "all_day": False,
+            "title": "Geschichte-Arbeit",
+            "start": "2026-12-08 09:40:00",
+            "end": "2026-12-08T10:40:00",
+            "properties": {
+                "Fach": "Geschichte",
+                "Klasse": "9C",
+                "Raum": "B204",
+                "Dauer": "60 Minuten",
+                "location": "Building B",
+            },
+        }
+        assert listed == {
+            "success": True,
+            "events": [schedule],
+            "count": 1,
+            "filters": {"year": 2026, "view_id": "school"},
+        }
+        assert upstream == original
+
+        views = AsyncMock(
+            return_value={
+                "success": True,
+                "calendar": {"first_id": "school", "key": "PRIVATE-KEY"},
+                "categories": [{"id": 1, "name": "Klausuren", "logo": "PRIVATE-URL"}],
+                "export_links": [{"url": "PRIVATE-URL"}],
+            }
+        )
+        monkeypatch.setattr(api_module, "get_calendar_overview", views)
+        assert await mcp._tool_manager.get_tool("lanis_calendar_views").fn() == {
+            "success": True,
+            "calendar": {"first_id": "school"},
+            "categories": [{"id": 1, "name": "Klausuren"}],
+        }
+
+        detail = AsyncMock(return_value={"success": True, "event": portal_event})
+        monkeypatch.setattr(api_module, "get_calendar_event", detail)
+        tool = mcp._tool_manager.get_tool("lanis_calendar_event")
+        assert await tool.fn(event_id="42", view_id="school") == {
+            "success": True,
+            "event": {**schedule, "description": "Quellenanalyse"},
+        }
+
+        detail.return_value = {"success": False, "error": "PRIVATE-URL"}
+        assert await tool.fn(event_id="42") == {
+            "success": False,
+            "error": "SCHOOL_UNAVAILABLE",
+        }
+        events.return_value = {"success": True, "events": []}
+        assert (await mcp._tool_manager.get_tool("lanis_calendar").fn(year=2026))["events"] == []
 
     asyncio.run(scenario())
 
@@ -2497,3 +2624,19 @@ def test_sent_messages_are_annotated_as_irreversible():
         assert annotations.destructiveHint is True
         assert annotations.readOnlyHint is False
         assert annotations.openWorldHint is True
+
+
+def test_submission_tool_inventory_matches_mcp():
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    submitted = json.loads((root / "chatgpt-app-submission.json").read_text())["tools"]
+    tools = {tool.name: tool for tool in mcp._tool_manager.list_tools()}
+    assert set(submitted) == set(tools)
+    for name, tool in tools.items():
+        hints = submitted[name]["annotations"]
+        assert tool.annotations.model_dump(
+            include={"readOnlyHint", "openWorldHint", "destructiveHint"}
+        ) == hints, name
+        assert tool.output_schema is not None, name

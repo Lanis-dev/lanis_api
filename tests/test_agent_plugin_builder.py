@@ -86,8 +86,14 @@ def test_source_archive_has_rooted_brand_assets_and_explains_installation(
 
     monkeypatch.setattr(builder.requests, "Session", lambda: SimpleNamespace(get=get))
     output = tmp_path / "source.zip"
+    publisher = tmp_path / "publisher"
+    publisher.write_text("Example Publisher\n", encoding="utf-8")
     monkeypatch.setattr(
-        "sys.argv", ["builder", "--issuer", issuer, "--output", str(output)]
+        "sys.argv",
+        [
+            "builder", "--issuer", issuer, "--output", str(output),
+            "--developer-name-file", str(publisher),
+        ],
     )
     if registration != "valid":
         with pytest.raises(SystemExit):
@@ -99,12 +105,14 @@ def test_source_archive_has_rooted_brand_assets_and_explains_installation(
     with ZipFile(output) as archive:
         manifest = json.loads(archive.read("lanis/plugin.json"))
         branding = manifest["extensions"]["com.openai"]["interface"]
+        assert branding["developerName"] == "Example Publisher"
         for key in ["logo", "composerIcon"]:
             assert branding[key].startswith("./")
             assert archive.read("lanis/" + branding[key][2:])
         config = json.loads(archive.read("lanis/mcp.json"))
         assert config["mcpServers"]["lanis"]["url"] == issuer + "/mcp"
     message = capsys.readouterr().out
+    assert "Example Publisher" not in message
     assert "With MCP" in message
     assert "not Skills only" in message
     assert "does not complete deployment" in message
@@ -117,9 +125,28 @@ def test_listing_has_review_cases_and_submission_sized_branding():
     manifest = json.loads((root / "plugins/lanis/plugin.json").read_text())
     settings = manifest["extensions"]["com.openai"]
     interface = settings["interface"]
+    assert "developerName" not in interface
     assert len(interface["shortDescription"]) <= 30
     assert len(interface["longDescription"]) <= 4000
     assert interface["category"] == "Education & Research"
+    app_import = json.loads((root / "chatgpt-app-submission.json").read_text())
+    translation = settings["publication"]["translations"]["de-DE"]
+    assert (
+        interface["longDescription"]
+        == translation["description"]
+        == app_import["app_info"]["description"]
+    )
+    assert "kostenlos" not in json.dumps(settings, ensure_ascii=False).casefold()
+    for index, case in enumerate(settings["review"]["test_cases"]["positive"]):
+        imported = app_import["test_cases"][index]
+        assert imported["user_prompt"] == case["prompt"]
+        assert imported["tools_triggered"] == case["tools_triggered"]
+        assert imported["expected_output"] == case["expected_behavior"]
+    assert any(
+        case["prompt"] == "When are my December 2026 exams?"
+        and case["tools_triggered"] == "lanis_exams"
+        for case in settings["review"]["test_cases"]["positive"]
+    )
     assert len(settings["review"]["test_cases"]["positive"]) == 5
     assert len(settings["review"]["test_cases"]["negative"]) == 3
     for case in settings["review"]["test_cases"]["positive"]:
@@ -134,7 +161,7 @@ def test_listing_has_review_cases_and_submission_sized_branding():
     assert len(icon) < 5 * 1024 * 1024
 
 
-def test_submission_release_refuses_missing_demo(monkeypatch, tmp_path):
+def test_submission_release_refuses_missing_demo(monkeypatch, tmp_path, capsys):
     """A valid live issuer must not turn an incomplete package into a release."""
     root = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location(
@@ -159,9 +186,39 @@ def test_submission_release_refuses_missing_demo(monkeypatch, tmp_path):
         )
     ))
     output = tmp_path / "release.zip"
+    publisher = tmp_path / "publisher"
+    publisher.write_text("Example Publisher\n", encoding="utf-8")
     monkeypatch.setattr("sys.argv", [
-        "builder", "--issuer", issuer, "--output", str(output), "--submission"
+        "builder", "--issuer", issuer, "--output", str(output), "--submission",
+        "--developer-name-file", str(publisher),
     ])
     with pytest.raises(SystemExit):
         builder.main()
+    assert not output.exists()
+    assert "Submission materials missing: demo recording" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("publisher_name", [None, "", "Two\nLines", "x" * 81])
+def test_builder_requires_valid_publisher_before_discovery(
+    monkeypatch, tmp_path, capsys, publisher_name
+):
+    from scripts import build_agent_plugin as builder
+
+    output = tmp_path / "release.zip"
+    publisher = tmp_path / "publisher"
+    if publisher_name is not None:
+        publisher.write_text(publisher_name, encoding="utf-8")
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "builder", "--issuer", "https://school-api.example",
+            "--output", str(output), "--submission", "--developer-name-file", str(publisher),
+        ],
+    )
+    monkeypatch.setattr(
+        builder.requests, "Session", lambda: pytest.fail("Unexpected discovery")
+    )
+    with pytest.raises(SystemExit):
+        builder.main()
+    assert "publisher name" in capsys.readouterr().err
     assert not output.exists()

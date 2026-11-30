@@ -58,7 +58,10 @@ sessions: no school password or Schulportal session is stored or restored.
 Demo tool calls reuse fictional REST samples, discard writes, and skip tool
 activity/last-used tracking, school caches, background jobs, and account analytics.
 Course reads retain the normal separation from grades and attendance, and
-read-only connections cannot invoke write tools. Simulated write results include
+read-only connections cannot invoke write tools. The reviewer MCP exam schedule
+and calendar include one fixed fictional exam on December 15, 2026 for the
+submission regression cases. Other demo dates still roll with the school week.
+Simulated write results include
 `simulated: true`; later reads still return the original fixtures.
 
 The public demo identity shares its agent connection management list between

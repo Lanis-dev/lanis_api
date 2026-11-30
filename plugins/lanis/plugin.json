@@ -1,14 +1,14 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "lanis",
-  "version": "0.1.1",
-  "description": "Verbinde dein LANIS-Schulkonto mit ChatGPT und bestimme selbst, welche Daten und Funktionen freigegeben sind.",
+  "version": "0.1.3",
+  "description": "Frage in ChatGPT nach Hausaufgaben, Prüfungsterminen, Stundenplänen und Vertretungen aus deinem Schulportal-Hessen-Konto.",
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "Lanis – Schulportal Hessen",
-        "shortDescription": "Dein Schulportal im Chat",
-        "longDescription": "Lanis für das Schulportal Hessen verbindet dein Schulportal-Hessen-Konto mit ChatGPT. Sieh Hausaufgaben, Kurse, Stundenplan, Vertretungen, Schultermine und Nachrichten ein. Mit gesonderter Freigabe sind auch persönliche Profildaten, Noten, Fehlzeiten, Videokonferenzlinks und unterstützte Änderungen verfügbar.\n\nWähle in LANIS eingeschränkten, vollen oder benutzerdefinierten Zugriff. Eingeschränkter Zugriff umfasst keine Noten, Fehlzeiten oder Schreibaktionen. Du kannst Berechtigungen jederzeit anpassen oder die Verbindung widerrufen. Stundenplanänderungen sind persönliche, wöchentlich wiederkehrende Anpassungen und ändern nicht den offiziellen Plan.\n\nLANIS ist kostenlos und unabhängig vom Land Hessen und Schulportal Hessen. Voraussetzung ist ein Konto an einer Schule, die Schulportal Hessen nutzt. Verfügbare Funktionen hängen von Schule und Konto ab.",
+        "shortDescription": "Aufgaben, Prüfungen und Pläne",
+        "longDescription": "Mit Lanis kannst du in ChatGPT nach deinen Hausaufgaben, Prüfungsterminen, Stundenplänen und Vertretungen fragen. Je nach Schule und Freigabe kannst du auch Schultermine, Nachrichten und Dateien abrufen.\n\nDu verbindest dein Schulportal-Hessen-Konto über Lanis und legst fest, welche Daten ChatGPT abrufen und welche Aktionen es ausführen darf. In den Lanis-Einstellungen kannst du die Freigaben ändern oder die Verbindung trennen. Funktionen wie Noten, Fehlzeiten und persönliche Videokonferenzlinks erfordern gesonderte Berechtigungen.\n\nLanis ist ein unabhängiges Angebot für Personen mit einem berechtigten Zugang zum Schulportal Hessen.",
         "category": "Education & Research",
         "capabilities": [
           "Hausaufgaben und Kurse",
@@ -19,13 +19,12 @@
         "defaultPrompt": [
           "Welche Hausaufgaben habe ich auf?",
           "Habe ich morgen Vertretung?",
-          "Wann ist meine nächste Klausur und was kommt darin vor?"
+          "Wann ist meine nächste Prüfung?"
         ],
         "logo": "./assets/icon.png",
         "composerIcon": "./assets/icon.png",
         "websiteURL": "https://lanis.arg-server.de/",
         "supportURL": "https://github.com/Lanis-dev/lanis_api/issues",
-        "developerName": "Joan Code",
         "privacyPolicyURL": "https://lanis.arg-server.de/privacy-policy",
         "termsOfServiceURL": "https://lanis.arg-server.de/terms-of-service"
       },
@@ -33,7 +32,7 @@
         "prompts": [
           "Habe ich morgen Vertretung?",
           "Welche Hausaufgaben habe ich auf?",
-          "Wann ist meine nächste Klausur und was kommt darin vor?"
+          "Wann ist meine nächste Prüfung?"
         ],
         "test_cases": {
           "positive": [
@@ -50,16 +49,16 @@
               "expected_behavior": "Kurs-IDs mit lanis_courses ermitteln und Kurse mit lanis_course lesen. Nur zurückgegebene Hausaufgaben und ihren Erledigungsstatus zusammenfassen; bei Bedarf weitere Seiten laden. Keine Änderungen vornehmen."
             },
             {
-              "description": "Nächste Klausur und Inhalte. Vorbereitung: separates Schultestkonto mit schoolwork:read und mindestens einer zukünftigen Klausur mit eingetragenem Thema.",
-              "prompt": "Wann ist meine nächste Klausur und was kommt darin vor?",
-              "tools_triggered": "lanis_connection, lanis_exams, lanis_courses, lanis_course",
-              "expected_behavior": "Zuerst die strukturierte persönliche Prüfungsliste mit lanis_exams lesen und den nächsten zukünftigen Termin anhand der Berliner Zeit bestimmen. Ergänzend Kursdetails für eingetragene Themen lesen. Quellen und Abdeckung kenntlich machen; fehlenden Prüfungsstoff ausdrücklich als unbekannt kennzeichnen. Keine Inhalte oder Termine erfinden."
+              "description": "Persönliche Prüfungstermine im Dezember 2026. Mit dem LANIS-Reviewkonto und schoolwork:read testen.",
+              "prompt": "When are my December 2026 exams?",
+              "tools_triggered": "lanis_exams",
+              "expected_behavior": "Die Arbeit in Politik und Wirtschaft am 15. Dezember 2026 in der 3.–4. Stunde aus Lerngruppen nennen, zusammen mit weiteren passenden Dezemberterminen. Keine Lehrkraftkürzel, internen Kurskennungen oder Rohdaten in der Werkzeugausgabe oder Antwort. Den Kalender nicht zusätzlich abrufen."
             },
             {
-              "description": "Nachrichtenübersicht ohne Lesestatusänderung. Vorbereitung: Testkonto mit Beispielnachrichten und messages:read.",
-              "prompt": "Zeig mir meine neuesten Nachrichten.",
-              "tools_triggered": "lanis_messages",
-              "expected_behavior": "Zurückgegebene Nachrichtenüberschriften auflisten und bei Bedarf weitere Seiten laden. Weder lanis_open_message noch Sende- oder Antwortfunktionen aufrufen. Den Lesestatus nicht verändern."
+              "description": "Klausurtermine und Details im Schulkalender. Mit dem LANIS-Reviewkonto und calendar:read testen.",
+              "prompt": "Wann steht die Arbeit in Politik und Wirtschaft im Dezember 2026 im Schulkalender und was ist das Thema?",
+              "tools_triggered": "lanis_calendar, lanis_calendar_event",
+              "expected_behavior": "Den Schulkalender-Eintrag am 15. Dezember von 09:40 bis 10:40 Uhr nennen und das Thema kommunale Wahlen aus dem ausgewählten Termin lesen. Lehrkraftkürzel, Rohdaten und freie Metadaten fehlen in beiden Werkzeugausgaben. Die Auskunft als Kalendereintrag kennzeichnen."
             },
             {
               "description": "Hausaufgabe ausdrücklich als erledigt markieren. Vorbereitung: separates Testkonto mit schoolwork:write. Zuerst Hausaufgaben anzeigen und eine tatsächlich zurückgegebene Hausaufgabe auswählen. Nur entbehrliche Testaufgaben verwenden.",
@@ -84,17 +83,17 @@
           ]
         },
         "commerce": false,
-        "commerce_description": "LANIS ist kostenlos. Es werden keine Produkte verkauft, Abogebühren erhoben oder Zahlungen verarbeitet."
+        "commerce_description": "Das Plugin verkauft keine Produkte und verarbeitet keine Zahlungen."
       },
       "publication": {
-        "release_notes": "OAuth-Verbindung mit getrennten Berechtigungen, kontospezifische Werkzeuge, strukturierte Prüfungsliste, Nachrichten, Dateien und persönliche Einstellungen. Verbesserte Ausgabeformate und Datenschutzinformationen.",
+        "release_notes": "Prüfungstermine kommen aus der persönlichen Lerngruppen-Liste. Kalenderergebnisse enthalten Termine und Planungsdetails. Lehrkraftkürzel und interne Kalenderdaten werden bei diesen Abrufen ausgelassen.",
         "countries": [
           "DE"
         ],
         "translations": {
           "de-DE": {
-            "subtitle": "Dein Schulportal im Chat",
-            "description": "Lanis für das Schulportal Hessen verbindet dein Schulportal-Hessen-Konto mit ChatGPT. Sieh Hausaufgaben, Kurse, Stundenplan, Vertretungen, Schultermine und Nachrichten ein. Mit gesonderter Freigabe sind auch persönliche Profildaten, Noten, Fehlzeiten, Videokonferenzlinks und unterstützte Änderungen verfügbar.\n\nWähle in LANIS eingeschränkten, vollen oder benutzerdefinierten Zugriff. Eingeschränkter Zugriff umfasst keine Noten, Fehlzeiten oder Schreibaktionen. Du kannst Berechtigungen jederzeit anpassen oder die Verbindung widerrufen. Stundenplanänderungen sind persönliche, wöchentlich wiederkehrende Anpassungen und ändern nicht den offiziellen Plan.\n\nLANIS ist kostenlos und unabhängig vom Land Hessen und Schulportal Hessen. Voraussetzung ist ein Konto an einer Schule, die Schulportal Hessen nutzt. Verfügbare Funktionen hängen von Schule und Konto ab."
+            "subtitle": "Aufgaben, Prüfungen und Pläne",
+            "description": "Mit Lanis kannst du in ChatGPT nach deinen Hausaufgaben, Prüfungsterminen, Stundenplänen und Vertretungen fragen. Je nach Schule und Freigabe kannst du auch Schultermine, Nachrichten und Dateien abrufen.\n\nDu verbindest dein Schulportal-Hessen-Konto über Lanis und legst fest, welche Daten ChatGPT abrufen und welche Aktionen es ausführen darf. In den Lanis-Einstellungen kannst du die Freigaben ändern oder die Verbindung trennen. Funktionen wie Noten, Fehlzeiten und persönliche Videokonferenzlinks erfordern gesonderte Berechtigungen.\n\nLanis ist ein unabhängiges Angebot für Personen mit einem berechtigten Zugang zum Schulportal Hessen."
           }
         }
       }
