@@ -106,10 +106,10 @@ def is_cancellation(value: str) -> bool:
     )
 
 
-def make(**fields: Any) -> dict:
+def make(*, cancelled: bool = False, **fields: Any) -> dict:
     if not fields["kind"] and is_cancellation(fields.get("info", "")):
         fields["kind"] = "Entfall"
-    fields["cancelled"] = is_cancellation(fields["kind"])
+    fields["cancelled"] = cancelled or is_cancellation(fields["kind"])
     return fields
 
 
@@ -213,6 +213,13 @@ def dsb_substitutions(tables: list[dict]) -> list[dict]:
                     if cells.get(name)
                 )
             )
+            kind = get("art")
+            independent_study = any(
+                re.fullmatch(r"evl|eigenverantw(?:ortliches|\.)? lernen", norm(value))
+                for value in (kind, teacher)
+            )
+            if independent_study:
+                kind = "Eigenverantw. Lernen"
             result.append(
                 make(
                     source="DSB",
@@ -224,7 +231,8 @@ def dsb_substitutions(tables: list[dict]) -> list[dict]:
                     oldTeacher=old_teacher,
                     teacher=teacher,
                     room=change(get("raum"))[1],
-                    kind=get("art")
+                    cancelled=independent_study,
+                    kind=kind
                     or (
                         "Entfall"
                         if any(is_cancellation(note) for note in notes)

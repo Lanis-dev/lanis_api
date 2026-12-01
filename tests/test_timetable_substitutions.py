@@ -187,6 +187,32 @@ def test_dsb_arrays_objects_arrow_changes_and_missing_dates():
     assert dsb_substitutions([{**table, "date": None}]) == []
 
 
+@pytest.mark.parametrize(
+    ("kind", "teacher"),
+    [
+        ("", "AB → Eigenverantw. Lernen"),
+        ("Vertretung", "AB → Eigenverantwortliches Lernen"),
+        ("EVL", "AB → –"),
+    ],
+)
+def test_dsb_independent_study_cancels_the_scheduled_lesson(kind, teacher):
+    changes = dsb_substitutions(
+        [
+            {
+                "date": DAY,
+                "headers": ["Klasse", "Stunde", "Fach", "Art", "Vertreter", "Hinweis"],
+                "rows": [["10B", "3–4", "Deutsch", kind, teacher, "Aufgaben im Kurs"]],
+            }
+        ]
+    )
+    (lesson,) = apply(changes)["lessons"]
+
+    assert lesson["cancelled"] is True
+    assert lesson["teacher"] == "AB"
+    assert lesson["substitution"]["kind"] == "Eigenverantw. Lernen"
+    assert lesson["info"] == "Aufgaben im Kurs"
+
+
 def timetable():
     return {
         "success": True,
