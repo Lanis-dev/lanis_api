@@ -3,7 +3,7 @@
 import logging
 import time
 from contextvars import ContextVar
-from functools import wraps
+from functools import partial, wraps
 from typing import Annotated, Any
 from urllib.parse import urlencode, urlsplit
 
@@ -12,14 +12,18 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.transport_security import (
+    RequestBodyLimitMiddleware,
+    TransportSecurityMiddleware,
+    TransportSecuritySettings,
+)
 from mcp.types import Icon, ToolAnnotations
 from pydantic import Field, ValidationError
 
 from api.observability import observe
 
 from . import agent_store as store
-from . import auth_db
+from . import auth_db, mcp_events
 from .agent_schedules import calendar_events
 from .agents import api_url, authenticate, ui_url
 
@@ -643,3 +647,36 @@ from .agent_tools import register_tools
 register_tools(tool, run)
 
 mcp_app = mcp.streamable_http_app()
+
+# Handle extension methods before the SDK validates requests against its core
+# method union, while keeping FastMCP's OAuth middleware on the same route.
+_mcp_endpoint = next(route.endpoint for route in mcp_app.routes if route.path == "/mcp")
+_core_endpoint = _mcp_endpoint.app
+_events_endpoint = RequestBodyLimitMiddleware(
+    partial(
+        mcp_events.route,
+        _core_endpoint,
+        TransportSecurityMiddleware(mcp.settings.transport_security),
+        identity,
+    ),
+    mcp.settings.max_request_body_size,
+)
+
+
+async def _mcp_with_events(scope, receive, send):
+    endpoint = _events_endpoint if mcp_events.enabled() else _core_endpoint
+    await endpoint(scope, receive, send)
+
+
+_mcp_endpoint.app = _mcp_with_events
+_core_capabilities = mcp._mcp_server.get_capabilities
+
+
+def _capabilities(*args, **kwargs):
+    capabilities = _core_capabilities(*args, **kwargs)
+    if mcp_events.enabled():
+        capabilities.events = {}
+    return capabilities
+
+
+mcp._mcp_server.get_capabilities = _capabilities

@@ -293,6 +293,29 @@ Push-service acceptance is not a device delivery receipt. Messages are retained 
 
 Polling remains subject to each account's active time window, interval, unread-message status, class scope and live login session. A newly enabled category first records a baseline. A successful test push does not test these automatic polling conditions. Real push delivery and deployment configuration must be checked separately; regression tests use temporary databases and an isolated simulated push service.
 
+## MCP Events
+
+The authenticated Streamable HTTP endpoint at `/mcp` can advertise MCP Events
+when the API starts with `LANIS_MCP_EVENTS_ENABLED=1`. The catalog follows the
+connected OAuth grant:
+
+| Event | OAuth scope | Trigger and payload |
+| --- | --- | --- |
+| `message.received` | `messages:read` | New unread conversation activity. The payload contains `conversation_id`, which is also an optional subscription filter. |
+| `timetable.substitution_added` | `timetable:read` | A substitution entry appears for the user's own class in the native or DSBmobile feed. The payload contains an opaque `change_id`. |
+
+Enable the corresponding category under **Settings → Benachrichtigungen** and
+keep a valid LANIS login. MCP subscriptions can drive those existing polls
+without a registered push device. Poll cadence and feed availability still
+apply. For timetable events, use the own-class setting. Each subscription
+baselines silently on its first successful poll for each feed.
+
+LANIS stores subscriptions and pending deliveries in its auth database and
+encrypts callback URLs and signing keys with the existing credential key.
+Subscriptions expire within 24 hours unless refreshed. Webhooks use public
+HTTPS on port 443 and Standard Webhooks signatures. Events use
+`cursor: null`; the server retries queued deliveries but does not offer replay.
+
 ## WhatsApp assistant
 
 WhatsApp is now managed in **Settings → Agents**, alongside Signal. Both channels

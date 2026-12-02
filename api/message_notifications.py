@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import threading
+import time as wall_time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
 from html import unescape
@@ -23,6 +24,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
 from fastapi.concurrency import run_in_threadpool
 
+from . import mcp_events
 from .android_push import (
     AndroidPushError,
     android_push_configured,
@@ -717,8 +719,10 @@ async def check_user_messages(
         return False
 
     subscriptions = await get_push_subscriptions(user_id)
-    if not subscriptions:
+    has_events = await mcp_events.has_subscribers(user_id, mcp_events.MESSAGE)
+    if not subscriptions and not has_events:
         return False
+    started_at = wall_time.time()
 
     try:
         session_data = await get_client(user_id)
@@ -777,6 +781,16 @@ async def check_user_messages(
             and previous_snapshot.get(conversation_id) != signature
         )
     ]
+
+    if has_events:
+        try:
+            await mcp_events.record_poll(
+                user_id, mcp_events.MESSAGE, "messages",
+                [(current_snapshot[item], item) for item in changed_ids],
+                started_at=started_at,
+            )
+        except Exception:
+            logger.error("MCP message event recording failed")
 
     subscriptions_by_endpoint = {
         subscription["endpoint"]: subscription
@@ -852,6 +866,7 @@ async def _deliver_plan_updates(
     subscriptions: List[Dict[str, Any]],
     *,
     dsb: bool = False,
+    event_poll_started: float | None = None,
     invalidate_cache: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> Tuple[Dict[str, Any], bool]:
     previous_entries = previous_state.get("entries")
@@ -859,6 +874,17 @@ async def _deliver_plan_updates(
     new_ids = []
     if scope_matches and isinstance(previous_entries, dict):
         new_ids = [entry_id for entry_id in snapshot if entry_id not in previous_entries]
+
+    if event_poll_started is not None:
+        source = "dsb" if dsb else "native"
+        try:
+            await mcp_events.record_poll(
+                user_id, mcp_events.TIMETABLE, source,
+                [(item, hashlib.sha256(f"{source}:{item}".encode()).hexdigest()) for item in new_ids],
+                started_at=event_poll_started,
+            )
+        except Exception:
+            logger.error("MCP substitution event recording failed")
 
     subscriptions_by_endpoint = {
         subscription["endpoint"]: subscription
@@ -947,8 +973,13 @@ async def check_user_vertretungsplan(
         return False
 
     subscriptions = await get_push_subscriptions(user_id)
-    if not subscriptions:
+    has_events = (
+        str(user.get("vertretungsplan_class_mode") or "own") == "own"
+        and await mcp_events.has_subscribers(user_id, mcp_events.TIMETABLE)
+    )
+    if not subscriptions and not has_events:
         return False
+    started_at = wall_time.time()
 
     dsb_result = None
     if get_dsb_plan is not None and dsb_due and _dsb_poll_slot(now) is not None:
@@ -1022,6 +1053,7 @@ async def check_user_vertretungsplan(
             return False
 
     scope = _vertretungsplan_scope(current_user, own_class)
+    event_poll_started = started_at if has_events and scope["mode"] == "own" else None
     native_changed = dsb_changed = False
     if native_available:
         snapshot, details = build_vertretungsplan_snapshot(plan_result, current_user, own_class)
@@ -1033,7 +1065,7 @@ async def check_user_vertretungsplan(
         }
         native_state, native_changed = await _deliver_plan_updates(
             user_id, previous_state, scope, snapshot, summaries, subscriptions,
-            invalidate_cache=invalidate_cache,
+            event_poll_started=event_poll_started, invalidate_cache=invalidate_cache,
         )
         next_state.pop("pending_deliveries", None)
         next_state.update(native_state)
@@ -1048,7 +1080,7 @@ async def check_user_vertretungsplan(
         }
         next_state["dsb"], dsb_changed = await _deliver_plan_updates(
             user_id, previous_state.get("dsb") or {}, scope, snapshot, summaries,
-            subscriptions, dsb=True,
+            subscriptions, dsb=True, event_poll_started=event_poll_started,
         )
 
     await save_vertretungsplan_notification_state(user_id, next_state)
