@@ -347,6 +347,8 @@ async def initialize() -> None:
         await db.execute("DELETE FROM analytics_diagnostics WHERE expires_at <= ?", (int(time.time()),))
         from .agent_store import SCHEMA
         await db.executescript(SCHEMA)
+        from .mcp_events import SCHEMA as MCP_EVENTS_SCHEMA
+        await db.executescript(MCP_EVENTS_SCHEMA)
         from .hosted_store import SCHEMA as HOSTED_SCHEMA
         await db.executescript(HOSTED_SCHEMA)
         await db.execute(

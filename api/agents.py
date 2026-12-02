@@ -579,11 +579,22 @@ async def token(request: Request):
             "unsupported_grant_type", "Use authorization_code or refresh_token."
         )
     raw = str(form.get("code" if kind == "code" else "refresh_token", ""))
-    async with store.database(True) as db:
+    token_id = store.digest(raw)
+    async with store.database() as db:
+        match = await store.one(
+            db, "SELECT grant_id FROM agent_tokens WHERE id=? AND kind=? AND client_id=?",
+            (token_id, kind, client_id),
+        )
+    if not match:
+        return oauth_error(
+            "invalid_grant",
+            "Invalid token or client. Reconnect LANIS from your agent.",
+        )
+    async with store.grant_lock(match["grant_id"]), store.database(True) as db:
         row = await store.one(
             db,
             "SELECT t.* FROM agent_tokens t JOIN agent_grants g ON g.id=t.grant_id WHERE t.id=? AND t.kind=? AND g.revoked=0",
-            (store.digest(raw), kind),
+            (token_id, kind),
         )
         if not row or row["client_id"] != form.get("client_id"):
             return oauth_error(
@@ -642,13 +653,15 @@ async def token(request: Request):
 @router.post("/oauth/revoke")
 async def revoke_token(request: Request):
     form = await request.form()
-    async with store.database(True) as db:
+    token_id = store.digest(str(form.get("token", "")))
+    client_id = str(form.get("client_id", ""))
+    async with store.database() as db:
         row = await store.one(
-            db,
-            "SELECT grant_id FROM agent_tokens WHERE id=? AND client_id=?",
-            (store.digest(str(form.get("token", ""))), str(form.get("client_id", ""))),
+            db, "SELECT grant_id FROM agent_tokens WHERE id=? AND client_id=?",
+            (token_id, client_id),
         )
-        if row:
+    if row:
+        async with store.grant_lock(row["grant_id"]), store.database(True) as db:
             await db.execute(
                 "UPDATE agent_grants SET revoked=1 WHERE id=?", (row["grant_id"],)
             )
@@ -684,7 +697,7 @@ class ConnectionUpdate(BaseModel):
 async def update_agent(
     grant_id: str, body: ConnectionUpdate, auth: Annotated[Any, Depends(owner)]
 ):
-    async with store.database(True) as db:
+    async with store.grant_lock(grant_id), store.database(True) as db:
         row = await store.one(
             db,
             "SELECT data FROM agent_grants WHERE id=? AND user_id=? AND revoked=0",
@@ -718,7 +731,7 @@ async def update_agent(
 
 @router.delete("/agents/{grant_id}")
 async def disconnect(grant_id: str, auth: Annotated[Any, Depends(owner)]):
-    async with store.database(True) as db:
+    async with store.grant_lock(grant_id), store.database(True) as db:
         await db.execute(
             "UPDATE agent_grants SET revoked=1 WHERE id=? AND user_id=?",
             (grant_id, auth.user_id),

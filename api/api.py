@@ -1553,8 +1553,10 @@ _existing_lifespan = app.router.lifespan_context
 async def _agents_lifespan(application):
     async with _existing_lifespan(application):
         async with mcp.session_manager.run():
-            from . import hosted_agents, signal
+            from . import hosted_agents, mcp_events, signal
             background = [asyncio.create_task(hosted_agents.scheduler())]
+            if mcp_events.enabled():
+                background.append(asyncio.create_task(mcp_events.delivery_worker()))
             if signal.configured():
                 background.append(asyncio.create_task(signal.receive_loop()))
             try:
