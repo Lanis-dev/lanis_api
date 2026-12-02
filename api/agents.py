@@ -697,6 +697,8 @@ class ConnectionUpdate(BaseModel):
 async def update_agent(
     grant_id: str, body: ConnectionUpdate, auth: Annotated[Any, Depends(owner)]
 ):
+    from .mcp_events import remove_unpermitted_subscriptions
+
     async with store.grant_lock(grant_id), store.database(True) as db:
         row = await store.one(
             db,
@@ -726,6 +728,7 @@ async def update_agent(
         await db.execute(
             "UPDATE agent_grants SET data=? WHERE id=?", (json.dumps(data), grant_id)
         )
+        await remove_unpermitted_subscriptions(db, grant_id, scopes)
     return {"success": True}
 
 

@@ -316,12 +316,15 @@ Subscriptions expire within 24 hours unless refreshed. Webhooks use public
 HTTPS on port 443 and Standard Webhooks signatures. Events use
 `cursor: null`. Receivers should deduplicate on `eventId`, since an interrupted
 delivery may be retried after the callback accepted it. Retries are bounded
-and there is no replay. Run the API as a single process when enabling events
-so grant revocation and active deliveries share the same lock. A callback in
-flight can briefly delay token exchanges and permission changes for its grant.
+and there is no replay. Repeated worker interruptions can exhaust the retry
+budget before the receiver gets the event. Run one API process, including
+during rollouts and rollbacks, so grant revocation and active deliveries
+share the same lock. A callback in flight can briefly delay token exchanges
+and permission changes for its grant.
 Disabling a notification category stops new events from that category. To
-cancel queued deliveries, unsubscribe or revoke the grant. Turning off MCP
-Events pauses delivery. Unexpired jobs can resume when it is re-enabled.
+cancel queued deliveries, unsubscribe, remove the event's OAuth permission,
+or revoke the grant. Turning off MCP Events pauses delivery. Unexpired jobs
+can resume when it is re-enabled.
 
 ## WhatsApp assistant
 

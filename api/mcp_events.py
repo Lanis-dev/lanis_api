@@ -465,8 +465,17 @@ async def record_poll(
             )
 
 
-async def deliver_one():
-    """Lease a due delivery across workers and retry with the same event ID."""
+async def remove_unpermitted_subscriptions(db, grant_id, scopes):
+    forbidden = [
+        (grant_id, name) for name, (scope, _) in EVENTS.items() if scope not in scopes
+    ]
+    await db.executemany(
+        "DELETE FROM mcp_event_subscriptions WHERE grant_id=? AND name=?", forbidden
+    )
+
+
+async def claim_deliveries(limit):
+    """Claim the oldest due events, with at most one per grant in a batch."""
     now = time.time()
     async with store.database(True) as db:
         await prune(db, now)
@@ -474,24 +483,42 @@ async def deliver_one():
             "UPDATE mcp_event_outbox SET payload=NULL, due=NULL WHERE attempts>=? AND due<=?",
             (MAX_ATTEMPTS, now),
         )
-        job = await store.one(
-            db,
+        async with db.execute(
             """
-            SELECT o.*, s.user_id, s.grant_id FROM mcp_event_outbox o
-            JOIN mcp_event_subscriptions s ON s.id=o.subscription_id
-            WHERE o.due<=? ORDER BY o.due LIMIT 1
-        """,
-            (now,),
+            SELECT * FROM (
+                SELECT o.*, s.user_id, s.grant_id,
+                       ROW_NUMBER() OVER (PARTITION BY s.grant_id ORDER BY o.due, o.event_id) AS position
+                FROM mcp_event_outbox o
+                JOIN mcp_event_subscriptions s ON s.id=o.subscription_id
+                WHERE o.due<=?
+            )
+            WHERE position=1 ORDER BY due, event_id LIMIT ?
+            """,
+            (now, limit),
+        ) as cursor:
+            jobs = await cursor.fetchall()
+        await db.executemany(
+            """UPDATE mcp_event_outbox SET due=?, attempts=attempts+1
+               WHERE subscription_id=? AND event_id=?""",
+            [(now + 60, job["subscription_id"], job["event_id"]) for job in jobs],
         )
-        if not job:
-            return False
-        key = job["subscription_id"], job["event_id"]
-        attempt = job["attempts"] + 1
-        await db.execute(
-            "UPDATE mcp_event_outbox SET due=?, attempts=? WHERE subscription_id=? AND event_id=?",
-            (now + 60, attempt, *key),
-        )
+    return jobs
 
+
+async def deliver_batch(limit=4):
+    jobs = await claim_deliveries(limit)
+    results = await asyncio.gather(
+        *(deliver_claim(job) for job in jobs), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return bool(jobs)
+
+
+async def deliver_claim(job):
+    key = job["subscription_id"], job["event_id"]
+    attempt = job["attempts"] + 1
     lock = await account_lifecycle_lock(job["user_id"])
     async with lock.shared(), store.grant_lock(job["grant_id"]):
         if not await auth_db.get_refresh_token_by_user_id(job["user_id"]):
@@ -499,7 +526,7 @@ async def deliver_one():
                 await db.execute(
                     "DELETE FROM mcp_event_subscriptions WHERE id=?", (key[0],)
                 )
-            return True
+            return
         async with store.database() as db:
             sub = await store.one(
                 db,
@@ -517,7 +544,7 @@ async def deliver_one():
                     await db.execute(
                         "DELETE FROM mcp_event_subscriptions WHERE id=?", (key[0],)
                     )
-            return True
+            return
         callback = callback_data(sub)
         keys = [callback["secret"]]
         if callback.get("rotation_until", 0) > time.time():
@@ -551,14 +578,13 @@ async def deliver_one():
                    WHERE subscription_id=? AND event_id=? AND attempts=?""",
                 (due, due, *key, attempt),
             )
-    return True
 
 
 async def delivery_worker():
     while True:
         try:
-            for _ in range(32):
-                if not await deliver_one():
+            for _ in range(8):
+                if not await deliver_batch():
                     break
         except Exception:  # noqa: BLE001 - keep the worker alive without logging callback data
             logger.error("MCP event delivery cycle failed")
