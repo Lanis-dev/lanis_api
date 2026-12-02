@@ -2656,6 +2656,8 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
     callbacks = []
     statuses = iter([503, 204, 413, 204, 410])
     callback = "https://receiver.example/events"
+    rotated_id = None
+    replacing_id = None
 
     async def receiver(url, body, headers, *, verification=False):
         payload = json.loads(body)
@@ -2669,7 +2671,10 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             for key in (b"a" * 32, b"b" * 32)
         ]
         signatures = headers["webhook-signature"].split()
-        assert signatures and all(signature in matches for signature in signatures)
+        if not verification and headers["X-MCP-Subscription-Id"] == rotated_id:
+            assert sorted(signatures) == sorted(matches)
+        else:
+            assert signatures == [matches[1] if verification and headers["X-MCP-Subscription-Id"] == replacing_id else matches[0]]
         callbacks.append((payload, headers))
         if verification:
             return 200, json.dumps({"challenge": payload["challenge"]}).encode()
@@ -2680,6 +2685,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
     monkeypatch.setattr(mcp.session_manager, "_has_started", False)
 
     async def scenario():
+        nonlocal rotated_id, replacing_id
         async with mcp.session_manager.run(), client() as c:
             async def token(scopes, owner_headers=HEAD):
                 cid, code, _ = await request_grant(c, scopes, owner_headers=owner_headers)
@@ -2732,10 +2738,12 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             assert subscribed["id"] == refreshed["id"] and len(callbacks) == 1
             date = datetime.fromisoformat(refreshed["refreshBefore"])
             assert 0 < (date - datetime.now(timezone.utc)).total_seconds() <= 86400
+            replacing_id = subscribed["id"]
             rotated = (await rpc("events/subscribe", params(
                 arguments={"conversation_id": "match"}, signing_secret=replacement
             ))).json()["result"]
             assert rotated["id"] == subscribed["id"] and len(callbacks) == 2
+            rotated_id, replacing_id = rotated["id"], None
 
             other = (await rpc("events/subscribe", message, auth=bob)).json()["result"]
             assert other["id"] != subscribed["id"]
@@ -2743,6 +2751,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
 
             class Portal:
                 revision = 1
+                periods = {"7B": 1, "8A": 1}
 
                 def nachrichten_get_headers(self, *_):
                     return {"success": True, "conversations": [
@@ -2754,7 +2763,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                 def vertretungsplan_get_plan(self, _):
                     return {"success": True, "days": [{"date": "2026-12-02", "substitutions": [
                         {"klasse": klass, "stunde": str(period), "fach": "synthetic private data"}
-                        for klass in ("7B", "8A") for period in range(1, self.revision + 1)
+                        for klass in ("7B", "8A") for period in range(1, self.periods[klass] + 1)
                     ]}]}
 
                 def benutzer_get_data(self):
@@ -2774,7 +2783,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                 return {"success": True, "tables": [{
                     "caption": "02.12.2026", "headers": ["Klasse", "Stunde", "Fach"],
                     "rows": [[klass, str(period), "synthetic private data"]
-                             for klass in ("7B", "8A") for period in range(1, portal.revision + 1)],
+                             for klass in ("7B", "8A") for period in range(1, portal.periods[klass] + 1)],
                 }]}
 
             async def poll(step):
@@ -2784,11 +2793,25 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
 
             await poll(0)
             assert not await mcp_events.deliver_one()
-            portal.revision += 1
+            portal.periods["8A"] += 1
             await poll(1)
+            assert not await mcp_events.deliver_one()
+
+            async with store.database(True) as db:
+                await db.execute("""
+                    CREATE TRIGGER test_fail_enqueue BEFORE INSERT ON mcp_event_outbox
+                    BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END
+                """)
+            portal.revision += 1
+            portal.periods["7B"] += 1
+            await poll(2)
+            assert not await mcp_events.deliver_one()
+            async with store.database(True) as db:
+                await db.execute("DROP TRIGGER test_fail_enqueue")
+            # Push checkpoints advanced, but MCP still sees the same changes.
+            await poll(3)
             assert await mcp_events.deliver_one()
             assert callbacks[-1][0]["data"] == {"conversation_id": "match"}
-            assert len(callbacks[-1][1]["webhook-signature"].split()) == 2
             # Make the persisted retry due without sleeping.
             async with store.database(True) as db:
                 await db.execute("UPDATE mcp_event_outbox SET due=0 WHERE attempts=1")
@@ -2800,27 +2823,34 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             assert callbacks[-1][1]["X-MCP-Subscription-Id"] == plan["id"]
             assert set(callbacks[-1][0]["data"]) == {"change_id"}
             native_change = callbacks[-1][0]
+            async with store.database() as db:
+                failed = await store.one(
+                    db, "SELECT due, payload FROM mcp_event_outbox WHERE event_id=?",
+                    (native_change["eventId"],),
+                )
+            assert failed == {"due": None, "payload": None}
             assert await mcp_events.deliver_one()
             assert callbacks[-1][0]["name"] == mcp_events.TIMETABLE
-            assert callbacks[-1][0]["data"] != native_change["data"]
+            assert set(callbacks[-1][0]["data"]) == {"change_id"}
+            assert callbacks[-1][0]["data"]["change_id"] != native_change["data"]["change_id"]
             assert "synthetic private data" not in repr(callbacks)
             assert all(headers["X-MCP-Subscription-Id"] != other["id"]
                        for payload, headers in callbacks if "eventId" in payload)
             assert (await rpc("events/unsubscribe", message, auth=bob)).json()["result"] == {}
+            async with store.database() as db:
+                assert await store.one(
+                    db, "SELECT id FROM mcp_event_subscriptions WHERE id=?", (other["id"],)
+                ) is None
             assert (await rpc("events/unsubscribe", message, auth=bob)).json()["result"] == {}
             assert not await mcp_events.deliver_one()
 
-            await mcp_events.record_poll(
-                prefs["user_id"], mcp_events.MESSAGE, "messages",
-                [(notifications._message_signature(portal.nachrichten_get_headers()["conversations"][0]), "match")],
-                started_at=time.time(),
-            )
+            await poll(4)
             assert not await mcp_events.deliver_one()
             portal.revision += 1
-            await notifications.check_user_messages(prefs, get_client, now=day + timedelta(hours=1))
+            await notifications.check_user_messages(prefs, get_client, now=day + timedelta(hours=2))
             assert await mcp_events.deliver_one()  # 410 cancels the subscription
             portal.revision += 1
-            await notifications.check_user_messages(prefs, get_client, now=day + timedelta(hours=2))
+            await notifications.check_user_messages(prefs, get_client, now=day + timedelta(hours=3))
             assert not await mcp_events.deliver_one()
 
             grant = await agents.authenticate(bob)
@@ -2835,5 +2865,81 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             async with store.database() as db:
                 assert await store.one(db, "SELECT id FROM mcp_event_subscriptions") is None
                 assert await store.one(db, "SELECT event_id FROM mcp_event_outbox") is None
+
+    asyncio.run(scenario())
+
+
+def test_mcp_event_delivery_ordering_with_grant_revocation(environment, monkeypatch):
+    from contextvars import ContextVar
+
+    from api import event_webhooks, mcp_events
+
+    monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
+    grant_lock = store.grant_lock
+    revocation_context = ContextVar("revocation_context", default=False)
+    waiting_to_revoke = asyncio.Event()
+    entered_callback = asyncio.Event()
+    release_callback = asyncio.Event()
+
+    @asynccontextmanager
+    async def track_lock(grant_id):
+        revoking = revocation_context.get()
+        if revoking:
+            waiting_to_revoke.set()
+        async with grant_lock(grant_id):
+            if revoking:
+                async with store.database() as db:
+                    assert await store.one(db, "SELECT id FROM mcp_event_subscriptions WHERE id='sub'")
+            yield
+
+    async def receiver(url, body, headers, *, verification=False):
+        if release_callback.is_set():
+            pytest.fail("A callback began after the grant was revoked")
+        entered_callback.set()
+        await release_callback.wait()
+        # Simulate another worker reclaiming the outbox lease while this
+        # response is in flight. Its claim must outlive the stale 410.
+        async with store.database(True) as db:
+            await db.execute("UPDATE mcp_event_outbox SET attempts=attempts+1, due=0")
+        return 410, b""
+
+    async def scenario():
+        async with client() as c:
+            cid, code, _ = await request_grant(c, "messages:read")
+            token = (await exchange(c, cid, code)).json()["access_token"]
+            grant = await agents.authenticate(token)
+            async with store.database(True) as db:
+                await db.execute(
+                    "INSERT INTO mcp_event_subscriptions VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    ("sub", grant["user_id"], grant["id"], mcp_events.MESSAGE, None, "url",
+                     auth_db._encrypt_password(mcp_events.canonical({
+                         "url": "https://receiver.example/events",
+                         "secret": "whsec_" + base64.b64encode(b"a" * 32).decode(),
+                     })), 0, time.time() + 60, 0),
+                )
+                await db.execute(
+                    "INSERT INTO mcp_event_outbox (subscription_id,event_id,payload,due) VALUES (?,?,?,0)",
+                    ("sub", "event", "{}"),
+                )
+
+            monkeypatch.setattr(store, "grant_lock", track_lock)
+            monkeypatch.setattr(event_webhooks, "post", receiver)
+            delivery = asyncio.create_task(mcp_events.deliver_one())
+            await asyncio.wait_for(entered_callback.wait(), 2)
+            async def revoke_grant():
+                revocation_context.set(True)
+                return await c.post("/oauth/revoke", data={"token": token, "client_id": cid})
+
+            revoke = asyncio.create_task(revoke_grant())
+            try:
+                await asyncio.wait_for(waiting_to_revoke.wait(), 2)
+                assert not revoke.done()
+                assert await agents.authenticate(token)
+            finally:
+                release_callback.set()
+            assert await delivery
+            assert (await revoke).status_code == 200
+            assert await agents.authenticate(token) is None
+            assert not await mcp_events.deliver_one()
 
     asyncio.run(scenario())

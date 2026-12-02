@@ -21,6 +21,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Tuple
 from urllib.parse import quote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import aiosqlite
 import requests
 from fastapi.concurrency import run_in_threadpool
 
@@ -786,10 +787,11 @@ async def check_user_messages(
         try:
             await mcp_events.record_poll(
                 user_id, mcp_events.MESSAGE, "messages",
-                [(current_snapshot[item], item) for item in changed_ids],
-                started_at=started_at,
+                {item: hashlib.sha256(revision.encode()).hexdigest()
+                 for item, revision in current_snapshot.items()},
+                started_at=started_at, eligible=unread_ids,
             )
-        except Exception:
+        except aiosqlite.Error:
             logger.error("MCP message event recording failed")
 
     subscriptions_by_endpoint = {
@@ -875,15 +877,17 @@ async def _deliver_plan_updates(
     if scope_matches and isinstance(previous_entries, dict):
         new_ids = [entry_id for entry_id in snapshot if entry_id not in previous_entries]
 
-    if event_poll_started is not None:
+    if event_poll_started is not None and mcp_events.enabled():
         source = "dsb" if dsb else "native"
         try:
             await mcp_events.record_poll(
                 user_id, mcp_events.TIMETABLE, source,
-                [(item, hashlib.sha256(f"{source}:{item}".encode()).hexdigest()) for item in new_ids],
+                {hashlib.sha256(f"{source}:{item}".encode()).hexdigest(): item
+                 for item in snapshot},
                 started_at=event_poll_started,
+                scope=hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest(),
             )
-        except Exception:
+        except aiosqlite.Error:
             logger.error("MCP substitution event recording failed")
 
     subscriptions_by_endpoint = {
@@ -979,7 +983,7 @@ async def check_user_vertretungsplan(
     )
     if not subscriptions and not has_events:
         return False
-    started_at = wall_time.time()
+    dsb_started_at = wall_time.time()
 
     dsb_result = None
     if get_dsb_plan is not None and dsb_due and _dsb_poll_slot(now) is not None:
@@ -996,10 +1000,12 @@ async def check_user_vertretungsplan(
 
     client = None
     plan_result = {}
+    native_started_at = None
     try:
         session_data = await get_client(user_id)
         client = getattr(session_data, "client", session_data)
         if native_checked_at is not None:
+            native_started_at = wall_time.time()
             plan_result = await run_in_threadpool(client.vertretungsplan_get_plan, False)
     except Exception as error:
         logger.warning("Vertretungsplan notification poll failed for %s: %s", user_id, error)
@@ -1053,7 +1059,7 @@ async def check_user_vertretungsplan(
             return False
 
     scope = _vertretungsplan_scope(current_user, own_class)
-    event_poll_started = started_at if has_events and scope["mode"] == "own" else None
+    emit_mcp_events = scope["mode"] == "own" and (has_events or bool(subscriptions))
     native_changed = dsb_changed = False
     if native_available:
         snapshot, details = build_vertretungsplan_snapshot(plan_result, current_user, own_class)
@@ -1065,7 +1071,8 @@ async def check_user_vertretungsplan(
         }
         native_state, native_changed = await _deliver_plan_updates(
             user_id, previous_state, scope, snapshot, summaries, subscriptions,
-            event_poll_started=event_poll_started, invalidate_cache=invalidate_cache,
+            event_poll_started=native_started_at if emit_mcp_events else None,
+            invalidate_cache=invalidate_cache,
         )
         next_state.pop("pending_deliveries", None)
         next_state.update(native_state)
@@ -1080,7 +1087,8 @@ async def check_user_vertretungsplan(
         }
         next_state["dsb"], dsb_changed = await _deliver_plan_updates(
             user_id, previous_state.get("dsb") or {}, scope, snapshot, summaries,
-            subscriptions, dsb=True, event_poll_started=event_poll_started,
+            subscriptions, dsb=True,
+            event_poll_started=dsb_started_at if emit_mcp_events else None,
         )
 
     await save_vertretungsplan_notification_state(user_id, next_state)

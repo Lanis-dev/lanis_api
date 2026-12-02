@@ -80,8 +80,9 @@ CREATE TABLE IF NOT EXISTS mcp_event_subscriptions (
 );
 CREATE INDEX IF NOT EXISTS mcp_event_subscriptions_user ON mcp_event_subscriptions(user_id);
 CREATE INDEX IF NOT EXISTS mcp_event_subscriptions_grant ON mcp_event_subscriptions(grant_id);
-CREATE TABLE IF NOT EXISTS mcp_event_baselines (
+CREATE TABLE IF NOT EXISTS mcp_event_checkpoints (
     subscription_id TEXT NOT NULL, source TEXT NOT NULL,
+    observed REAL NOT NULL, scope TEXT NOT NULL, revisions TEXT NOT NULL,
     PRIMARY KEY (subscription_id, source)
 );
 CREATE TABLE IF NOT EXISTS mcp_event_outbox (
@@ -90,9 +91,9 @@ CREATE TABLE IF NOT EXISTS mcp_event_outbox (
     PRIMARY KEY (subscription_id, event_id)
 );
 CREATE INDEX IF NOT EXISTS mcp_event_outbox_due ON mcp_event_outbox(due);
-CREATE TRIGGER IF NOT EXISTS mcp_event_subscription_cleanup AFTER DELETE ON mcp_event_subscriptions
+CREATE TRIGGER IF NOT EXISTS mcp_event_subscription_cleanup_checkpoint AFTER DELETE ON mcp_event_subscriptions
 BEGIN
-    DELETE FROM mcp_event_baselines WHERE subscription_id=OLD.id;
+    DELETE FROM mcp_event_checkpoints WHERE subscription_id=OLD.id;
     DELETE FROM mcp_event_outbox WHERE subscription_id=OLD.id;
 END;
 CREATE TRIGGER IF NOT EXISTS mcp_event_grant_delete AFTER DELETE ON agent_grants
@@ -389,16 +390,19 @@ async def route(app, security, identity, scope, receive, send):
     return await JSONResponse(envelope)(scope, receive, send)
 
 
-async def record_poll(user_id, name, source, changes, *, started_at):
-    """Fan out a successful, authorized poll. Each subscription baselines independently.
+async def record_poll(
+    user_id, name, source, revisions, *, started_at, eligible=None, scope=""
+):
+    """Commit a per-subscription checkpoint and its outbox entries together.
 
-    Changes are (source revision, public resource ID) pairs. The caller supplies
-    only a user's own message changes or their own-class substitution changes.
+    Revisions map allowed resource IDs to stable hashes. When provided, eligible
+    selects the entries that can wake the subscriber, such as unread messages.
     """
     if not enabled():
         return
     now = time.time()
     id_field = EVENTS[name][1]["payloadSchema"]["required"][0]
+    revisions = {key: value for key, value in revisions.items() if identifier(key)}
     async with store.database(True) as db:
         async with db.execute(
             """SELECT * FROM mcp_event_subscriptions
@@ -412,35 +416,53 @@ async def record_poll(user_id, name, source, changes, *, started_at):
                     "DELETE FROM mcp_event_subscriptions WHERE id=?", (sub["id"],)
                 )
                 continue
-            baseline = await db.execute(
-                "INSERT OR IGNORE INTO mcp_event_baselines VALUES (?,?)",
-                (sub["id"], source),
+            key = sub["id"], source
+            checkpoint = await store.one(
+                db,
+                "SELECT * FROM mcp_event_checkpoints WHERE subscription_id=? AND source=?",
+                key,
             )
-            if baseline.rowcount:
+            if checkpoint and checkpoint["observed"] >= started_at:
                 continue
-            for revision, resource_id in changes:
-                if not identifier(resource_id) or sub["filter_id"] not in (
-                    None,
-                    resource_id,
-                ):
-                    continue
-                event_id = "evt_" + store.digest(
-                    canonical(
-                        [sub["id"], sub["created"], source, revision, resource_id]
-                    )
-                )
-                payload = {
-                    "eventId": event_id,
-                    "name": name,
-                    "timestamp": utc_timestamp(now),
-                    "data": {id_field: resource_id},
-                    "cursor": None,
+            current = revisions
+            if sub["filter_id"] is not None:
+                current = {
+                    item: revision
+                    for item, revision in revisions.items()
+                    if item == sub["filter_id"]
                 }
-                await db.execute(
+            if checkpoint and checkpoint["scope"] == scope:
+                previous = json.loads(checkpoint["revisions"])
+                events = []
+                for resource_id, revision in current.items():
+                    if previous.get(resource_id) == revision or (
+                        eligible is not None and resource_id not in eligible
+                    ):
+                        continue
+                    event_id = "evt_" + store.digest(
+                        canonical(
+                            [sub["id"], sub["created"], source, revision, resource_id]
+                        )
+                    )
+                    payload = {
+                        "eventId": event_id,
+                        "name": name,
+                        "timestamp": utc_timestamp(now),
+                        "data": {id_field: resource_id},
+                        "cursor": None,
+                    }
+                    events.append((sub["id"], event_id, canonical(payload), now))
+                await db.executemany(
                     """INSERT OR IGNORE INTO mcp_event_outbox
                        (subscription_id,event_id,payload,due) VALUES (?,?,?,?)""",
-                    (sub["id"], event_id, canonical(payload), now),
+                    events,
                 )
+            await db.execute(
+                """INSERT INTO mcp_event_checkpoints VALUES (?,?,?,?,?)
+                   ON CONFLICT(subscription_id,source) DO UPDATE SET
+                   observed=excluded.observed, scope=excluded.scope, revisions=excluded.revisions""",
+                (*key, started_at, scope, canonical(current)),
+            )
 
 
 async def deliver_one():
@@ -455,7 +477,7 @@ async def deliver_one():
         job = await store.one(
             db,
             """
-            SELECT o.*, s.user_id FROM mcp_event_outbox o
+            SELECT o.*, s.user_id, s.grant_id FROM mcp_event_outbox o
             JOIN mcp_event_subscriptions s ON s.id=o.subscription_id
             WHERE o.due<=? ORDER BY o.due LIMIT 1
         """,
@@ -471,7 +493,7 @@ async def deliver_one():
         )
 
     lock = await account_lifecycle_lock(job["user_id"])
-    async with lock.shared():
+    async with lock.shared(), store.grant_lock(job["grant_id"]):
         if not await auth_db.get_refresh_token_by_user_id(job["user_id"]):
             async with store.database(True) as db:
                 await db.execute(
@@ -513,8 +535,11 @@ async def deliver_one():
             if status == 410:
                 # A concurrent refresh may already have verified a replacement key.
                 await db.execute(
-                    "DELETE FROM mcp_event_subscriptions WHERE id=? AND callback=? AND expires=?",
-                    (key[0], sub["callback"], sub["expires"]),
+                    """DELETE FROM mcp_event_subscriptions WHERE id=? AND callback=? AND expires=?
+                       AND EXISTS (SELECT 1 FROM mcp_event_outbox
+                                   WHERE subscription_id=mcp_event_subscriptions.id
+                                     AND event_id=? AND attempts=?)""",
+                    (key[0], sub["callback"], sub["expires"], key[1], attempt),
                 )
             due = (
                 time.time() + 15 * 2 ** (attempt - 1)

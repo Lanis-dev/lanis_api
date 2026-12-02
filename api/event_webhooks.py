@@ -105,47 +105,50 @@ def public_address(value):
 async def post(url, body, headers, *, verification=False):
     target = target_url(url)
     try:
-        async with asyncio.timeout(10):
-            records = await asyncio.get_running_loop().getaddrinfo(
-                target.raw_host.decode("ascii").strip("[]"),
-                443,
-                type=socket.SOCK_STREAM,
-            )
-            addresses = list(dict.fromkeys(record[4][0] for record in records))
-            if not addresses or not all(
-                public_address(address) for address in addresses
-            ):
-                raise CallbackError("unsafe_address")
-            # Use a direct transport. It never follows redirects and avoids
-            # the HTTPX client's request URL logs, which could expose hook tokens.
-            async with httpx.AsyncHTTPTransport(trust_env=False) as transport:
-                for index, address in enumerate(addresses):
-                    request = httpx.Request(
-                        "POST",
-                        target.copy_with(host=address),
-                        content=body,
-                        headers={**headers, "Host": target.netloc.decode("ascii")},
-                        # httpcore uses this for TLS hostname verification.
-                        extensions={"sni_hostname": target.host},
-                    )
-                    try:
-                        response = await transport.handle_async_request(request)
-                    except (httpx.ConnectError, httpx.ConnectTimeout):
-                        if index == len(addresses) - 1:
-                            raise
-                        continue
-                    try:
-                        if not verification or not response.is_success:
-                            return response.status_code, b""
-                        raw = bytearray()
-                        async for chunk in response.aiter_raw():
-                            raw.extend(chunk)
-                            if len(raw) > 4096:
-                                raise CallbackError("challenge_failed")
-                        return response.status_code, bytes(raw)
-                    finally:
-                        await response.aclose()
-    except (TimeoutError, httpx.TimeoutException):
+        return await asyncio.wait_for(
+            _post(target, body, headers, verification=verification), timeout=10
+        )
+    except (asyncio.TimeoutError, httpx.TimeoutException):
         raise CallbackError("timeout") from None
     except (OSError, httpx.HTTPError):
         raise CallbackError("connection_failed") from None
+
+
+async def _post(target, body, headers, *, verification):
+    records = await asyncio.get_running_loop().getaddrinfo(
+        target.raw_host.decode("ascii").strip("[]"),
+        443,
+        type=socket.SOCK_STREAM,
+    )
+    addresses = list(dict.fromkeys(record[4][0] for record in records))
+    if not addresses or not all(public_address(address) for address in addresses):
+        raise CallbackError("unsafe_address")
+    # Use a direct transport. It never follows redirects and avoids
+    # the HTTPX client's request URL logs, which could expose hook tokens.
+    async with httpx.AsyncHTTPTransport(trust_env=False) as transport:
+        for index, address in enumerate(addresses):
+            request = httpx.Request(
+                "POST",
+                target.copy_with(host=address),
+                content=body,
+                headers={**headers, "Host": target.netloc.decode("ascii")},
+                # httpcore uses this for TLS hostname verification.
+                extensions={"sni_hostname": target.host},
+            )
+            try:
+                response = await transport.handle_async_request(request)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if index == len(addresses) - 1:
+                    raise
+                continue
+            try:
+                if not verification or not response.is_success:
+                    return response.status_code, b""
+                raw = bytearray()
+                async for chunk in response.aiter_raw():
+                    raw.extend(chunk)
+                    if len(raw) > 4096:
+                        raise CallbackError("challenge_failed")
+                return response.status_code, bytes(raw)
+            finally:
+                await response.aclose()

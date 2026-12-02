@@ -314,7 +314,10 @@ LANIS stores subscriptions and pending deliveries in its auth database and
 encrypts callback URLs and signing keys with the existing credential key.
 Subscriptions expire within 24 hours unless refreshed. Webhooks use public
 HTTPS on port 443 and Standard Webhooks signatures. Events use
-`cursor: null`; the server retries queued deliveries but does not offer replay.
+`cursor: null`. Receivers should deduplicate on `eventId`, since an interrupted
+delivery may be retried after the callback accepted it. Retries are bounded
+and there is no replay. Run the API as a single process when enabling events
+so grant revocation and active deliveries share the same lock.
 
 ## WhatsApp assistant
 
