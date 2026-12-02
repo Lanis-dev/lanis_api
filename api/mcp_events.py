@@ -441,7 +441,7 @@ async def record_poll(
                         continue
                     event_id = "evt_" + store.digest(
                         canonical(
-                            [sub["id"], sub["created"], source, revision, resource_id]
+                            [sub["id"], sub["created"], source, started_at, resource_id]
                         )
                     )
                     payload = {

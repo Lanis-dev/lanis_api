@@ -123,3 +123,46 @@ def test_callback_verification_reads_only_a_small_response(monkeypatch):
             await event_webhooks.post(url, b"{}", {}, verification=True)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "error, expected_hosts",
+    [
+        (httpx.ConnectTimeout, ["1.1.1.1", "8.8.8.8"]),
+        (httpx.ReadTimeout, ["1.1.1.1"]),
+    ],
+)
+def test_callback_falls_back_only_when_connection_fails(
+    monkeypatch, error, expected_hosts
+):
+    hosts = []
+
+    async def scenario():
+        async def resolve(*args, **kwargs):
+            return [
+                (None, None, None, None, (address, 443))
+                for address in ("1.1.1.1", "8.8.8.8")
+            ]
+
+        def receiver(request):
+            hosts.append(request.url.host)
+            assert request.extensions["timeout"]["connect"] < 10
+            if len(hosts) == 1:
+                raise error("synthetic timeout")
+            return httpx.Response(204)
+
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+        monkeypatch.setattr(
+            event_webhooks.httpx,
+            "AsyncHTTPTransport",
+            lambda **kwargs: httpx.MockTransport(receiver),
+        )
+        url = "https://receiver.example/hook"
+        if error is httpx.ReadTimeout:
+            with pytest.raises(event_webhooks.CallbackError, match="timeout"):
+                await event_webhooks.post(url, b"{}", {})
+        else:
+            assert await event_webhooks.post(url, b"{}", {}) == (204, b"")
+        assert hosts == expected_hosts
+
+    asyncio.run(scenario())

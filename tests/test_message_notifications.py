@@ -1625,3 +1625,49 @@ def test_message_poll_persists_delivery_state_when_stale_cleanup_fails(monkeypat
     asyncio.run(scenario())
     assert sent_endpoints == ["https://push.example/one", "https://push.example/two"]
     assert "pending_deliveries" not in state
+
+
+def test_shared_dsb_observation_keeps_its_original_fetch_time(monkeypatch):
+    fetched = []
+    observed = {}
+    first_observation = asyncio.Event()
+    clock = iter((100.0, 200.0))
+
+    async def users():
+        return [{"user_id": "user-a"}, {"user_id": "user-b"}]
+
+    async def session(_user_id):
+        return {"school_id": "school-a"}
+
+    async def check_messages(*args, **kwargs):
+        return False
+
+    async def check_plan(user, get_client, *, get_dsb_plan, **kwargs):
+        user_id = user["user_id"]
+        if user_id == "user-b":
+            await first_observation.wait()
+        observed[user_id] = await get_dsb_plan(user["school_id"])
+        first_observation.set()
+
+    async def load(school_id):
+        fetched.append(school_id)
+        return {"success": True}
+
+    monkeypatch.setattr(notifications, "get_enabled_notification_users", users)
+    monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", session)
+    monkeypatch.setattr(notifications, "check_user_messages", check_messages)
+    monkeypatch.setattr(notifications, "check_user_vertretungsplan", check_plan)
+    monkeypatch.setattr(notifications, "wall_time", SimpleNamespace(time=lambda: next(clock)))
+
+    async def scenario():
+        await asyncio.wait_for(
+            notifications.run_message_notification_cycle(None, get_dsb_plan=load),
+            timeout=2,
+        )
+
+    asyncio.run(scenario())
+    assert fetched == ["school-a"]
+    assert observed == {
+        "user-a": (100.0, {"success": True}),
+        "user-b": (100.0, {"success": True}),
+    }

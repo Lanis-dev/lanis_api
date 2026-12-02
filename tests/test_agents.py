@@ -2654,7 +2654,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
     secret = "whsec_" + base64.b64encode(b"a" * 32).decode()
     replacement = "whsec_" + base64.b64encode(b"b" * 32).decode()
     callbacks = []
-    statuses = iter([503, 204, 413, 204, 410])
+    statuses = iter([503, 204, 413, 204, 204, 204, 410])
     callback = "https://receiver.example/events"
     rotated_id = None
     replacing_id = None
@@ -2780,7 +2780,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                      "start_time": "07:00", "end_time": "21:00"}
             day = datetime(2026, 12, 2, 10, tzinfo=ZoneInfo("Europe/Berlin"))
             async def dsb_plan(_):
-                return {"success": True, "tables": [{
+                return time.time(), {"success": True, "tables": [{
                     "caption": "02.12.2026", "headers": ["Klasse", "Stunde", "Fach"],
                     "rows": [[klass, str(period), "synthetic private data"]
                              for klass in ("7B", "8A") for period in range(1, portal.periods[klass] + 1)],
@@ -2833,6 +2833,10 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             assert callbacks[-1][0]["name"] == mcp_events.TIMETABLE
             assert set(callbacks[-1][0]["data"]) == {"change_id"}
             assert callbacks[-1][0]["data"]["change_id"] != native_change["data"]["change_id"]
+            first_timetable_ids = {
+                payload["data"]["change_id"]: payload["eventId"]
+                for payload, _ in callbacks if payload.get("name") == mcp_events.TIMETABLE
+            }
             assert "synthetic private data" not in repr(callbacks)
             assert all(headers["X-MCP-Subscription-Id"] != other["id"]
                        for payload, headers in callbacks if "eventId" in payload)
@@ -2846,6 +2850,17 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
 
             await poll(4)
             assert not await mcp_events.deliver_one()
+            portal.periods["7B"] -= 1
+            await poll(5)
+            assert not await mcp_events.deliver_one()
+            portal.periods["7B"] += 1
+            await poll(6)
+            for _ in range(2):
+                assert await mcp_events.deliver_one()
+                payload = callbacks[-1][0]
+                assert payload["eventId"] != first_timetable_ids[payload["data"]["change_id"]]
+            assert not await mcp_events.deliver_one()
+
             portal.revision += 1
             await notifications.check_user_messages(prefs, get_client, now=day + timedelta(hours=2))
             assert await mcp_events.deliver_one()  # 410 cancels the subscription
@@ -2884,10 +2899,13 @@ def test_mcp_event_delivery_ordering_with_grant_revocation(environment, monkeypa
     @asynccontextmanager
     async def track_lock(grant_id):
         revoking = revocation_context.get()
+        lock = grant_lock(grant_id)
         if revoking:
             waiting_to_revoke.set()
-        async with grant_lock(grant_id):
+            assert lock.locked(), "Delivery must hold the grant when revocation begins"
+        async with lock:
             if revoking:
+                assert release_callback.is_set(), "Revocation acquired the grant during delivery"
                 async with store.database() as db:
                     assert await store.one(db, "SELECT id FROM mcp_event_subscriptions WHERE id='sub'")
             yield

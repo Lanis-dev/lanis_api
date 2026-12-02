@@ -317,7 +317,11 @@ HTTPS on port 443 and Standard Webhooks signatures. Events use
 `cursor: null`. Receivers should deduplicate on `eventId`, since an interrupted
 delivery may be retried after the callback accepted it. Retries are bounded
 and there is no replay. Run the API as a single process when enabling events
-so grant revocation and active deliveries share the same lock.
+so grant revocation and active deliveries share the same lock. A callback in
+flight can briefly delay token exchanges and permission changes for its grant.
+Disabling a notification category stops new events from that category. To
+cancel queued deliveries, unsubscribe or revoke the grant. Turning off MCP
+Events pauses delivery. Unexpired jobs can resume when it is re-enabled.
 
 ## WhatsApp assistant
 

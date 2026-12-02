@@ -133,7 +133,11 @@ async def _post(target, body, headers, *, verification):
                 content=body,
                 headers={**headers, "Host": target.netloc.decode("ascii")},
                 # httpcore uses this for TLS hostname verification.
-                extensions={"sni_hostname": target.host},
+                extensions={
+                    "sni_hostname": target.host,
+                    # Leave room for another vetted address under the overall deadline.
+                    "timeout": {"connect": 3.0},
+                },
             )
             try:
                 response = await transport.handle_async_request(request)
