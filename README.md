@@ -269,7 +269,7 @@ original fetch timestamps so the UI can identify stale data.
 
 ## Push notifications
 
-Authenticated users can opt in to daytime polling for new messages and Vertretungsplan entries from the Lanis UI settings. The default polling window is 07:00–21:00 in the user's configured timezone, with a 15-minute interval. Each category creates its own baseline before sending notifications, so enabling it does not alert on existing content. Vertretungsplan notifications default to the user's own class and can instead target selected classes or the full plan.
+Authenticated users can opt in to daytime polling for new messages and Vertretungsplan entries from the Lanis UI settings. Lanis checks the Schulportal every 15 minutes from 07:00 to 21:00 in the Europe/Berlin time zone. The backend sets this schedule for all accounts. Each category creates its own baseline before sending notifications, so enabling it does not alert on existing content. Vertretungsplan notifications default to the user's own class and can instead target selected classes or the full plan.
 
 Web Push requires these environment variables on the API server:
 
