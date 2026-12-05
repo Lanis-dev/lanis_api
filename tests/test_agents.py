@@ -2775,9 +2775,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                 return SimpleNamespace(client=portal)
 
             prefs = {"user_id": HEAD["X-Session-Token"], "enabled": True,
-                     "messages_enabled": True, "vertretungsplan_enabled": True,
-                     "timezone": "Europe/Berlin", "poll_interval_minutes": 5,
-                     "start_time": "07:00", "end_time": "21:00"}
+                     "messages_enabled": True, "vertretungsplan_enabled": True}
             day = datetime(2026, 12, 2, 10, tzinfo=ZoneInfo("Europe/Berlin"))
             async def dsb_plan(_):
                 return time.time(), {"success": True, "tables": [{

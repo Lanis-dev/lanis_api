@@ -19,7 +19,7 @@ from datetime import datetime, time, timedelta
 from html import unescape
 from typing import Any, Awaitable, Callable, Dict, List, Tuple
 from urllib.parse import quote, urlsplit, urlunsplit
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 import requests
@@ -56,12 +56,16 @@ _PUSH_ADMISSION_LOCK = threading.Lock()
 SCHEDULER_TICK_SECONDS = 60
 MAX_CONCURRENT_USER_POLLS = 4
 DSB_POLL_INTERVAL_MINUTES = 5
+NOTIFICATION_POLL_TIMEZONE = ZoneInfo("Europe/Berlin")
+NOTIFICATION_POLL_START = time(7)
+NOTIFICATION_POLL_END = time(21)
+NOTIFICATION_POLL_INTERVAL_MINUTES = 15
+
 DSB_POLL_START = time(7)
 DSB_POLL_END = time(16)
 DsbPlanLoader = Callable[[str], Awaitable[Dict[str, Any] | None]]
 DsbPlanObservation = Tuple[float, Dict[str, Any] | None]
 DsbPlanObservationLoader = Callable[[str], Awaitable[DsbPlanObservation]]
-CLOCK_PATTERN = re.compile(r"^\d{2}:\d{2}$")
 PERMANENT_PUSH_STATUS_CODES = frozenset({404, 410})
 MESSAGE_PUSH_TTL_SECONDS = 24 * 60 * 60
 PLAN_PUSH_TTL_SECONDS = 60 * 60
@@ -258,16 +262,6 @@ def vertretungsplan_notification_options(
     }
 
 
-def _parse_notification_clock(value: Any) -> time:
-    text = str(value)
-    if not CLOCK_PATTERN.fullmatch(text):
-        raise ValueError("expected HH:MM")
-    parsed = time.fromisoformat(text)
-    if parsed.tzinfo is not None:
-        raise ValueError("notification clocks must not include a timezone offset")
-    return parsed
-
-
 def _decode_push_key(value: Any, expected_length: int) -> bytes | None:
     if not isinstance(value, str) or not value:
         return None
@@ -295,25 +289,7 @@ def is_valid_push_subscription(subscription: Dict[str, Any]) -> bool:
 
 
 def validate_notification_preferences(preferences: Dict[str, Any]) -> None:
-    """Validate clock and timezone values before they reach the scheduler."""
-    for key in ("start_time", "end_time"):
-        try:
-            _parse_notification_clock(preferences[key])
-        except (KeyError, TypeError, ValueError) as error:
-            raise ValueError(f"Invalid {key}; expected HH:MM") from error
-
-    try:
-        ZoneInfo(str(preferences["timezone"]))
-    except (KeyError, ZoneInfoNotFoundError) as error:
-        raise ValueError("Invalid timezone") from error
-
-    try:
-        interval = int(preferences.get("poll_interval_minutes", 15))
-    except (TypeError, ValueError) as error:
-        raise ValueError("poll_interval_minutes must be between 5 and 60") from error
-    if interval < 5 or interval > 60:
-        raise ValueError("poll_interval_minutes must be between 5 and 60")
-
+    """Validate notification categories and class filters."""
     if (
         preferences.get("enabled")
         and not preferences.get("messages_enabled")
@@ -337,24 +313,15 @@ def validate_notification_preferences(preferences: Dict[str, Any]) -> None:
         raise ValueError("At least one class is required for selected class mode")
 
 
-def is_notification_window_open(
-    preferences: Dict[str, Any], now: datetime | None = None
-) -> bool:
-    """Return whether a user's configured local daytime window is open."""
-    try:
-        timezone = ZoneInfo(str(preferences["timezone"]))
-        start = _parse_notification_clock(preferences["start_time"])
-        end = _parse_notification_clock(preferences["end_time"])
-    except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
-        return False
+def _notification_local_time(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(NOTIFICATION_POLL_TIMEZONE)
+    return now.astimezone(NOTIFICATION_POLL_TIMEZONE)
 
-    local_now = datetime.now(timezone) if now is None else now.astimezone(timezone)
-    current = local_now.time().replace(tzinfo=None)
-    if start == end:
-        return True
-    if start < end:
-        return start <= current < end
-    return current >= start or current < end
+
+def is_notification_window_open(now: datetime | None = None) -> bool:
+    """Return whether the server-wide Schulportal polling window is open."""
+    return NOTIFICATION_POLL_START <= _notification_local_time(now).time() < NOTIFICATION_POLL_END
 
 
 def _dsb_poll_slot(now: datetime | None = None) -> datetime | None:
@@ -702,23 +669,13 @@ async def check_user_messages(
     if (
         not user.get("enabled")
         or not user.get("messages_enabled", True)
-        or not is_notification_window_open(user, now)
+        or not is_notification_window_open(now)
     ):
         return False
 
-    try:
-        timezone = ZoneInfo(str(user["timezone"]))
-    except (KeyError, ZoneInfoNotFoundError):
-        logger.warning("Message notification poll skipped for %s: invalid timezone", user_id)
-        return False
-    local_now = datetime.now(timezone) if now is None else now.astimezone(timezone)
+    local_now = _notification_local_time(now)
     previous_state = await get_message_notification_state(user_id)
-    try:
-        interval = int(user.get("poll_interval_minutes", 15))
-    except (TypeError, ValueError):
-        logger.warning("Message notification poll skipped for %s: invalid interval", user_id)
-        return False
-    if not _is_due(previous_state, interval, local_now):
+    if not _is_due(previous_state, NOTIFICATION_POLL_INTERVAL_MINUTES, local_now):
         return False
 
     subscriptions = await get_push_subscriptions(user_id)
@@ -757,7 +714,7 @@ async def check_user_messages(
         if (
             not current_user.get("enabled")
             or not current_user.get("messages_enabled", True)
-            or not is_notification_window_open(current_user, now)
+            or not is_notification_window_open(now)
         ):
             return False
         previous_state = await get_message_notification_state(user_id)
@@ -959,22 +916,16 @@ async def check_user_vertretungsplan(
         return False
 
     dsb_due = get_dsb_plan is not None and _dsb_poll_slot(now) is not None
-    native_window_open = is_notification_window_open(user, now)
+    native_window_open = is_notification_window_open(now)
     if not (native_window_open or dsb_due):
         return False
 
     previous_state = await get_vertretungsplan_notification_state(user_id) or {}
     native_checked_at = None
     if native_window_open:
-        timezone = ZoneInfo(str(user["timezone"]))
-        local_now = datetime.now(timezone) if now is None else now.astimezone(timezone)
-        try:
-            interval = int(user.get("poll_interval_minutes", 15))
-        except (TypeError, ValueError):
-            logger.warning("Vertretungsplan notification poll skipped for %s: invalid interval", user_id)
-        else:
-            if _is_due(previous_state, interval, local_now):
-                native_checked_at = local_now.isoformat()
+        local_now = _notification_local_time(now)
+        if _is_due(previous_state, NOTIFICATION_POLL_INTERVAL_MINUTES, local_now):
+            native_checked_at = local_now.isoformat()
     if native_checked_at is None and not dsb_due:
         return False
 
@@ -1031,7 +982,7 @@ async def check_user_vertretungsplan(
             return False
         if not current_user.get("enabled") or not current_user.get("vertretungsplan_enabled", False):
             return False
-        if not is_notification_window_open(current_user, now):
+        if not is_notification_window_open(now):
             native_checked_at = None
         previous_state = await get_vertretungsplan_notification_state(user_id) or {}
 

@@ -358,10 +358,6 @@ class NotificationPreferencesRequest(BaseModel):
     vertretungsplan_classes: List[str] = Field(
         default_factory=list, description="Classes used when class mode is selected"
     )
-    start_time: str = Field("07:00", description="Local time at which polling may start")
-    end_time: str = Field("21:00", description="Local time at which polling may stop")
-    poll_interval_minutes: int = Field(15, ge=5, le=60)
-    timezone: str = Field("Europe/Berlin", description="IANA timezone used for the polling window")
     show_preview: bool = Field(True, description="Include sender and subject in push notifications")
 
 
