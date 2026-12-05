@@ -86,10 +86,6 @@ DEFAULT_NOTIFICATION_PREFERENCES: Dict[str, Any] = {
     "vertretungsplan_enabled": False,
     "vertretungsplan_class_mode": "own",
     "vertretungsplan_classes": [],
-    "start_time": "07:00",
-    "end_time": "21:00",
-    "poll_interval_minutes": 15,
-    "timezone": "Europe/Berlin",
     "show_preview": True,
 }
 DEFAULT_SIDEBAR_ORDER = [
@@ -1544,10 +1540,6 @@ def _notification_preferences_from_row(row: Any) -> Dict[str, Any]:
         "vertretungsplan_enabled": bool(row["vertretungsplan_enabled"]),
         "vertretungsplan_class_mode": row["vertretungsplan_class_mode"],
         "vertretungsplan_classes": [str(value) for value in classes],
-        "start_time": row["start_time"],
-        "end_time": row["end_time"],
-        "poll_interval_minutes": int(row["poll_interval_minutes"]),
-        "timezone": row["timezone"],
         "show_preview": bool(row["show_preview"]),
     }
 
@@ -1945,8 +1937,7 @@ async def get_notification_preferences(user_id: str) -> Dict[str, Any]:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT enabled, messages_enabled, vertretungsplan_enabled, "
-            "vertretungsplan_class_mode, vertretungsplan_classes, start_time, "
-            "end_time, poll_interval_minutes, timezone, show_preview "
+            "vertretungsplan_class_mode, vertretungsplan_classes, show_preview "
             "FROM notification_preferences WHERE user_id = ?",
             (user_id,),
         ) as cursor:
@@ -1988,19 +1979,14 @@ async def save_notification_preferences(
                 """
                 INSERT INTO notification_preferences
                     (user_id, enabled, messages_enabled, vertretungsplan_enabled,
-                     vertretungsplan_class_mode, vertretungsplan_classes, start_time,
-                     end_time, poll_interval_minutes, timezone, show_preview, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                     vertretungsplan_class_mode, vertretungsplan_classes, show_preview, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(user_id) DO UPDATE SET
                     enabled = excluded.enabled,
                     messages_enabled = excluded.messages_enabled,
                     vertretungsplan_enabled = excluded.vertretungsplan_enabled,
                     vertretungsplan_class_mode = excluded.vertretungsplan_class_mode,
                     vertretungsplan_classes = excluded.vertretungsplan_classes,
-                    start_time = excluded.start_time,
-                    end_time = excluded.end_time,
-                    poll_interval_minutes = excluded.poll_interval_minutes,
-                    timezone = excluded.timezone,
                     show_preview = excluded.show_preview,
                     updated_at = CURRENT_TIMESTAMP
                 """,
@@ -2011,10 +1997,6 @@ async def save_notification_preferences(
                     int(bool(values["vertretungsplan_enabled"])),
                     values["vertretungsplan_class_mode"],
                     classes_json,
-                    values["start_time"],
-                    values["end_time"],
-                    int(values["poll_interval_minutes"]),
-                    values["timezone"],
                     int(bool(values["show_preview"])),
                 ),
             )
@@ -2383,8 +2365,7 @@ async def get_enabled_notification_users() -> List[Dict[str, Any]]:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             """
-            SELECT p.user_id, p.enabled, p.start_time, p.end_time,
-                   p.poll_interval_minutes, p.timezone, p.show_preview,
+            SELECT p.user_id, p.enabled, p.show_preview,
                    p.messages_enabled, p.vertretungsplan_enabled,
                    p.vertretungsplan_class_mode, p.vertretungsplan_classes
             FROM notification_preferences p

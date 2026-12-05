@@ -277,7 +277,7 @@ def test_notification_storage_round_trip(tmp_path, monkeypatch):
         assert defaults["enabled"] is False
         assert defaults["messages_enabled"] is True
         assert defaults["vertretungsplan_class_mode"] == "own"
-        assert defaults["poll_interval_minutes"] == 15
+        assert "poll_interval_minutes" not in defaults
 
         await auth_db.save_notification_preferences(
             "user-a",
@@ -345,10 +345,6 @@ def test_notification_storage_round_trip(tmp_path, monkeypatch):
             "vertretungsplan_enabled": False,
             "vertretungsplan_class_mode": "own",
             "vertretungsplan_classes": [],
-            "start_time": "08:00",
-            "end_time": "18:30",
-            "poll_interval_minutes": 30,
-            "timezone": "Europe/Berlin",
             "show_preview": False,
         }
         assert await auth_db.get_push_subscriptions("user-a") == [
@@ -366,48 +362,14 @@ def test_notification_storage_round_trip(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_notification_window_supports_daytime_and_overnight_ranges():
-    daytime = {
-        "start_time": "07:00",
-        "end_time": "21:00",
-        "timezone": "Europe/Berlin",
-    }
-    overnight = {
-        "start_time": "22:00",
-        "end_time": "06:00",
-        "timezone": "Europe/Berlin",
-    }
-    timezone = ZoneInfo("Europe/Berlin")
+def test_notification_window_uses_berlin_time():
+    berlin = ZoneInfo("Europe/Berlin")
+    utc = ZoneInfo("UTC")
 
-    assert notifications.is_notification_window_open(
-        daytime, datetime(2026, 8, 21, 12, 0, tzinfo=timezone)
-    )
-    assert not notifications.is_notification_window_open(
-        daytime, datetime(2026, 8, 21, 22, 0, tzinfo=timezone)
-    )
-    assert notifications.is_notification_window_open(
-        overnight, datetime(2026, 8, 21, 23, 0, tzinfo=timezone)
-    )
-    assert notifications.is_notification_window_open(
-        overnight, datetime(2026, 8, 21, 5, 0, tzinfo=timezone)
-    )
-    assert not notifications.is_notification_window_open(
-        overnight, datetime(2026, 8, 21, 12, 0, tzinfo=timezone)
-    )
-
-
-def test_notification_preferences_reject_timezone_offsets_in_clocks():
-    preferences = {
-        "start_time": "07:00+02:00",
-        "end_time": "21:00",
-        "timezone": "Europe/Berlin",
-    }
-
-    with pytest.raises(ValueError):
-        notifications.validate_notification_preferences(preferences)
-    assert not notifications.is_notification_window_open(
-        preferences, datetime(2026, 8, 21, 12, 0, tzinfo=ZoneInfo("Europe/Berlin"))
-    )
+    assert not notifications.is_notification_window_open(datetime(2026, 8, 21, 6, 59, tzinfo=berlin))
+    assert notifications.is_notification_window_open(datetime(2026, 8, 21, 5, 0, tzinfo=utc))
+    assert notifications.is_notification_window_open(datetime(2026, 8, 21, 20, 59, tzinfo=berlin))
+    assert not notifications.is_notification_window_open(datetime(2026, 8, 21, 19, 0, tzinfo=utc))
 
 
 def test_enabled_notification_preferences_require_a_notification_category():
