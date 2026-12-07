@@ -117,3 +117,38 @@ def test_unrelated_data_and_table_markers_are_unavailable():
     assert result["success"] is True
     assert result["available"] is False
     assert result["days"] == []
+
+
+def test_personal_plan_discovers_days_from_panel_ids():
+    html = """
+    <div id="tag07_12_2026">
+      <table id="vtable07_12_2026">
+        <thead><tr>
+          <th data-field="Stunde">Stunde</th>
+          <th data-field="Klasse">Klasse</th>
+          <th data-field="Fach">Fach</th>
+        </tr></thead>
+        <tbody><tr><td>2</td><td>8b</td><td>Deutsch</td></tr></tbody>
+      </table>
+    </div>
+    <button data-tag="08_12_2026">Dienstag</button>
+    <div id="tag08_12_2026">
+      <table class="infos">
+        <tr class="header"><td>Hinweise</td></tr>
+        <tr><td>Geänderter Unterrichtsbeginn</td></tr>
+      </table>
+    </div>
+    """
+
+    result = vertretungsplan_get_plan(FakeClient(html))
+
+    assert result["success"] is True
+    assert result["available"] is True
+    assert result["mode"] == "non_ajax"
+    assert result["count"] == 1
+    assert [day["date"] for day in result["days"]] == ["07.12.2026", "08.12.2026"]
+    assert result["days"][0]["substitutions"][0]["klasse"] == "8b"
+    assert result["days"][1]["substitutions"] == []
+    assert result["days"][1]["infos"] == [
+        {"header": "Hinweise", "values": ["Geänderter Unterrichtsbeginn"]}
+    ]
