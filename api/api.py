@@ -4326,6 +4326,68 @@ def _rewrite_location(location: str, target_host: str, proxy_prefix: str) -> str
     return location
 
 
+async def _portal_app_url(client, app_name: str):
+    # Read the portal catalog without resolving every external app's redirects.
+    # Resolution can fail or consume one-time authentication URLs before launch.
+    try:
+        catalog = await run_in_threadpool(client.get_apps)
+    except Exception as error:
+        raise HTTPException(status_code=502, detail="Could not load portal apps") from error
+    if not catalog.get("success"):
+        raise HTTPException(status_code=502, detail="Could not load portal apps")
+    entries = catalog.get("data", {}).get("entrys", [])
+    module = next(
+        (entry for entry in entries
+         if str(entry.get("Name") or "").strip().casefold() == app_name.strip().casefold()),
+        None,
+    )
+    if module is None:
+        raise HTTPException(status_code=404, detail=f"App '{app_name}' not found")
+    link = module.get("link")
+    if not link:
+        raise HTTPException(status_code=404, detail="No portal URL")
+    return module, urljoin(client.BASE_START_URL.rstrip("/") + "/", link)
+
+
+async def _record_app_launch(session_data, name: str):
+    try:
+        await user_metrics_db.record_module_open(session_data.school_id, session_data.username, name)
+    except Exception:
+        logger.warning("Could not record module usage", exc_info=True)
+
+
+class AndroidAppLaunchRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=512)
+
+
+@app.post("/apps/android-launch")
+async def android_app_launch(
+    payload: AndroidAppLaunchRequest,
+    request: Request,
+    x_session_token: str = Header(..., alias="X-Session-Token"),
+):
+    """Provide the current SPH session to the packaged Android WebView."""
+    # Do not expose this credential response to the LANIS website or previews.
+    if request.headers.get("origin") != "https://localhost":
+        raise HTTPException(status_code=403, detail="This launch is for the Android app")
+    session_data = await client_dependency(request, x_session_token)
+    module, portal_url = await _portal_app_url(session_data.client, payload.name)
+
+    from fastapi.responses import JSONResponse
+    from api.app_launch import android_launch_session
+
+    try:
+        launch = android_launch_session(session_data.client, portal_url)
+    except ValueError as error:
+        raise HTTPException(status_code=502, detail="Could not start app login") from error
+
+    await _record_app_launch(session_data, str(module.get("Name") or payload.name))
+    return JSONResponse(launch, headers={
+        "Cache-Control": "private, no-store",
+        "Referrer-Policy": "no-referrer",
+    })
+
+
 @app.api_route(
     "/app/{app_name}/{path:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
@@ -4355,26 +4417,7 @@ async def app_launch(
 
     client = session_data.client
 
-    # Read the portal catalog without resolving every external app's redirects.
-    # Resolution can fail or consume one-time authentication URLs before launch.
-    try:
-        catalog = await run_in_threadpool(client.get_apps)
-    except Exception as error:
-        raise HTTPException(status_code=502, detail="Could not load portal apps") from error
-    if not catalog.get("success"):
-        raise HTTPException(status_code=502, detail="Could not load portal apps")
-    entries = catalog.get("data", {}).get("entrys", [])
-    module = next(
-        (entry for entry in entries
-         if str(entry.get("Name") or "").strip().casefold() == app_name.strip().casefold()),
-        None,
-    )
-    if module is None:
-        raise HTTPException(status_code=404, detail=f"App '{app_name}' not found")
-    link = module.get("link")
-    if not link:
-        raise HTTPException(status_code=404, detail="No portal URL")
-    portal_url = urljoin(client.BASE_START_URL.rstrip("/") + "/", link)
+    module, portal_url = await _portal_app_url(client, app_name)
 
     from api.app_launch import browser_launch_url
     try:
@@ -4382,14 +4425,7 @@ async def app_launch(
     except (ValueError, http_requests.RequestException) as error:
         raise HTTPException(status_code=502, detail="Could not start app login") from error
 
-    try:
-        await user_metrics_db.record_module_open(
-            session_data.school_id,
-            session_data.username,
-            str(module.get("Name") or app_name),
-        )
-    except Exception:
-        logger.warning("Could not record module usage", exc_info=True)
+    await _record_app_launch(session_data, str(module.get("Name") or app_name))
 
     return Response(status_code=303, headers={
         "Location": destination,
