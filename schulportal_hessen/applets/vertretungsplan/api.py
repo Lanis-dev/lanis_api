@@ -95,25 +95,17 @@ def _extract_ajax_dates(html: str) -> List[str]:
     return dates
 
 
-def _has_native_plan_markup(soup: BeautifulSoup, dates: List[str]) -> bool:
-    """Return whether the page exposes the native SPH substitution plan.
-
-    Schools without the native module can still return a successful HTML page
-    from ``vertretungsplan.php``. Looking for the page's date/table markers
-    lets callers distinguish that response from an actually available plan.
-    """
-    if dates:
-        return True
-
-    for element in soup.select("[data-tag]"):
-        date_tag = element.get("data-tag", "").strip()
-        if not _parse_date_tag(date_tag):
-            continue
-        tag_id = _normalize_tag_id(date_tag)
-        if soup.find(id=f"vtable{date_tag}") or soup.find(id=f"vtable{tag_id}"):
-            return True
-
-    return False
+def _non_ajax_date_tags(soup: BeautifulSoup) -> List[str]:
+    """Discover personal-plan days, including panels without day buttons."""
+    dates: Dict[datetime, str] = {}
+    for element in soup.select("[data-tag], [id^=tag]"):
+        panel_id = element.get("id", "")
+        panel_date = panel_id[3:] if panel_id.startswith("tag") else ""
+        for value in (element.get("data-tag", "").strip(), panel_date):
+            parsed = _parse_date_tag(value)
+            if parsed:
+                dates.setdefault(parsed, value)
+    return list(dates.values())
 
 
 def _normalize_tag_id(date_str: str) -> str:
@@ -132,13 +124,14 @@ def _parse_non_ajax_day(
 
     tag_id = _normalize_tag_id(date_tag)
     vtable = soup.find(id=f"vtable{date_tag}") or soup.find(id=f"vtable{tag_id}")
-    if not vtable:
+    info_container = soup.find(id=f"tag{date_tag}") or soup.find(id=f"tag{tag_id}")
+    infos = _parse_info_tables(info_container)
+    if not vtable and not infos:
         return None
 
-    headers: List[str] = []
-    for th in vtable.find_all("th"):
-        if th.has_attr("data-field"):
-            headers.append(th.get("data-field", "").strip())
+    headers = []
+    if vtable:
+        headers = [th["data-field"].strip() for th in vtable.select("th[data-field]")]
 
     def cell_value(name: str, fields: List[Any]) -> str:
         if name not in headers:
@@ -149,7 +142,8 @@ def _parse_non_ajax_day(
         return fields[index].get_text(" ", strip=True)
 
     substitutions: List[Dict[str, Any]] = []
-    for row in vtable.select("tbody tr"):
+    rows = vtable.select("tbody tr") if vtable else []
+    for row in rows:
         if row.find("td", attrs={"colspan": True}):
             continue
         fields = row.find_all("td")
@@ -168,11 +162,10 @@ def _parse_non_ajax_day(
             }
         )
 
-    info_container = soup.find(id=f"tag{date_tag}") or soup.find(id=f"tag{tag_id}")
     return {
         "date": parsed.strftime("%d.%m.%Y"),
         "substitutions": substitutions,
-        "infos": _parse_info_tables(info_container) or None,
+        "infos": infos or None,
     }
 
 
@@ -260,7 +253,6 @@ def vertretungsplan_get_plan(self, include_raw: bool = False) -> Dict[str, Any]:
         soup = BeautifulSoup(html, "html.parser")
         last_updated = _parse_last_updated(html)
         dates = _extract_ajax_dates(html)
-        available = _has_native_plan_markup(soup, dates)
         days: List[Dict[str, Any]] = []
 
         if dates:
@@ -275,10 +267,7 @@ def vertretungsplan_get_plan(self, include_raw: bool = False) -> Dict[str, Any]:
             mode = "ajax"
         else:
             mode = "non_ajax"
-            for element in soup.select("[data-tag]"):
-                date_tag = element.get("data-tag", "").strip()
-                if not date_tag:
-                    continue
+            for date_tag in _non_ajax_date_tags(soup):
                 day = _parse_non_ajax_day(soup, date_tag)
                 if day:
                     days.append(day)
@@ -287,7 +276,7 @@ def vertretungsplan_get_plan(self, include_raw: bool = False) -> Dict[str, Any]:
         return {
             "success": True,
             "source": "schulportal",
-            "available": available,
+            "available": bool(days),
             "mode": mode,
             "last_updated": last_updated.isoformat() if last_updated else None,
             "days": days,
