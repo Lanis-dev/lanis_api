@@ -557,7 +557,12 @@ def register_tools(tool, run):
             write=True,
         )
 
-    @tool("timetable:write", write=True, title="Edit a recurring weekly lesson")
+    @tool(
+        "timetable:write",
+        write=True,
+        destructive=True,
+        title="Edit a recurring weekly lesson",
+    )
     async def lanis_update_lesson(
         date: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")],
         period: Identifier,

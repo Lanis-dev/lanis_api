@@ -1007,6 +1007,7 @@ def test_agent_lesson_patch_preserves_details_and_timetable_reads_overrides(
             },
         )
         edit = mcp._tool_manager.get_tool("lanis_update_lesson")
+        assert edit.annotations.destructiveHint is True
         result = await edit.fn(date="2026-10-26", period="1", room="New")
         lesson = result["lesson"]
         assert lesson["room"] == "New"

@@ -456,12 +456,12 @@
       "annotations": {
         "readOnlyHint": false,
         "openWorldHint": true,
-        "destructiveHint": false
+        "destructiveHint": true
       },
       "justifications": {
         "read_only_justification": "Creates or updates a recurring weekly personal LANIS timetable override.",
         "open_world_justification": "Operates within the connected LANIS account, which represents access to an external school service; the server conservatively declares an open-world boundary.",
-        "destructive_justification": "Does not delete records or perform irreversible message sending or binding election submission."
+        "destructive_justification": "Can overwrite personal timetable overrides or hide a lesson every week. The official school timetable remains unchanged."
       }
     }
   },
