@@ -183,7 +183,7 @@
         "destructiveHint": false
       },
       "justifications": {
-        "read_only_justification": "Checks profile availability under a separate permission and returns only status, without personal fields.",
+        "read_only_justification": "Reads only the class code from the profile for matching substitutions and class-specific notices. All other profile fields are withheld from ChatGPT.",
         "open_world_justification": "Accesses the external Schulportal service for the connected account’s requested school workflow.",
         "destructive_justification": "Does not delete records or perform irreversible message sending or binding election submission."
       }

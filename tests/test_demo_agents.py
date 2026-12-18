@@ -168,10 +168,13 @@ def test_demo_oauth_mcp_scopes_refresh_and_revocation(monkeypatch):
                 assert not result.get("isError"), (name, result)
                 assert result["structuredContent"].get("success"), (name, result)
                 if name == "lanis_profile":
-                    assert result["structuredContent"] == {"success": True}
-                    assert [json.loads(c["text"]) for c in result["content"]] == [
-                        {"success": True}
-                    ]
+                    expected = {
+                        "success": True,
+                        "class": "9C",
+                        "privacy_notice": "Other profile fields are withheld for privacy.",
+                    }
+                    assert result["structuredContent"] == expected
+                    assert [json.loads(c["text"]) for c in result["content"]] == [expected]
                 if name == "lanis_submissions":
                     discovered_submissions = result["structuredContent"]["submissions"]
                     assert discovered_submissions
