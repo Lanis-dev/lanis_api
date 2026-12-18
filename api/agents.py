@@ -98,8 +98,8 @@ SCOPES = {
         "group": "Module",
     },
     "profile:personal:read": {
-        "title": "Persönliches Profil lesen",
-        "description": "Persönliche Schulprofil-, Identitäts- und Klassendaten",
+        "title": "Profilverfügbarkeit prüfen",
+        "description": "Prüft den Zugriff auf das Schulprofil und gibt nur den Status zurück.",
         "group": "Sensible Daten",
         "sensitive": True,
     },

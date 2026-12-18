@@ -762,8 +762,10 @@ def test_personal_profile_requires_fresh_sensitive_permission(environment, monke
 
         allowed.add("profile:personal:read")
         assert "lanis_profile" in {t.name for t in await agent_mcp.permitted_tools()}
-        assert (await tool.fn())["name"] == "Alice"
+        assert await tool.fn() == {"success": True}
         profile.assert_awaited_once()
+        profile.return_value = {"success": False, "error": "Alice", "data": {"id": 42}}
+        assert await tool.fn() == {"success": False, "error": "PROFILE_UNAVAILABLE"}
 
     assert agents.SCOPES["profile:personal:read"]["sensitive"]
     assert "profile:personal:read" not in agents.RESTRICTED_SCOPES

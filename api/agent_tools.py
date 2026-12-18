@@ -16,6 +16,13 @@ Identifier = Annotated[str, Field(min_length=1, max_length=200)]
 Text = Annotated[str, Field(min_length=1, max_length=5000)]
 
 
+def profile_status(result):
+    # Both demo and live responses can include arbitrary personal fields.
+    if isinstance(result, dict) and result.get("success") is True:
+        return {"success": True}
+    return {"success": False, "error": "PROFILE_UNAVAILABLE"}
+
+
 def portal_lesson_defaults(plan, lesson_date, period):
     """Seed a new override from one unambiguous lesson in the user's raw plan."""
     from datetime import date
@@ -240,9 +247,9 @@ def register_tools(tool, run):
             ),
         )
 
-    @tool("profile:personal:read", title="Read personal school profile")
+    @tool("profile:personal:read", title="Check profile availability", project=profile_status)
     async def lanis_profile() -> dict[str, Any]:
-        """Signed-in user’s Schulportal profile, identity and class information. Use to establish which student or class school-wide data applies to. Returns own-account profile data."""
+        """Check whether the Schulportal profile is accessible. Returns status only, without profile fields."""
         from .api import get_user_data
 
         return await run("profile:personal:read", lambda auth: get_user_data(auth=auth))
