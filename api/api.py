@@ -2545,6 +2545,64 @@ async def get_account_preferences(
     }
 
 
+class ExperienceSurvey(BaseModel):
+    design: int = Field(ge=1, le=10, strict=True)
+    speed: int = Field(ge=1, le=10, strict=True)
+    usability: int = Field(ge=1, le=10, strict=True)
+    clarity: int = Field(ge=1, le=10, strict=True)
+    reliability: int = Field(ge=1, le=10, strict=True)
+    satisfaction: int = Field(ge=1, le=10, strict=True)
+    ranking: list[Literal[
+        "Design", "Tempo", "Module", "App-Installation", "Bedienung",
+        "Benachrichtigungen", "Zusatzfunktionen",
+    ]] = Field(min_length=7, max_length=7)
+    comment: str = Field(default="", max_length=2000)
+    issues: list[Literal[
+        "Zu lange Ladezeiten", "Fehler und Abstürze", "Fehlende Funktionen",
+        "Unübersichtliche Oberfläche", "Probleme bei der Anmeldung",
+        "Unzuverlässige Benachrichtigungen", "Sonstiges", "Nichts davon",
+    ]] = Field(min_length=1, max_length=8)
+
+
+async def survey_eligible(auth: AuthSession) -> bool:
+    user = await user_metrics_db.get_user(auth.school_id, auth.username)
+    return user is not None and user.first_seen < datetime.utcnow() - timedelta(days=3)
+
+
+@app.get("/feedback/experience")
+async def experience_status(auth: AuthSession = Depends(local_auth_dependency)):
+    return {"due": await survey_eligible(auth) and not await feedback_db.survey_completed(auth.user_id)}
+
+
+@app.post("/feedback/experience")
+async def submit_experience(payload: ExperienceSurvey, auth: AuthSession = Depends(local_auth_dependency)):
+    from sqlite3 import IntegrityError
+
+    if "Nichts davon" in payload.issues and len(payload.issues) > 1:
+        raise HTTPException(status_code=422, detail="Widersprüchliche Auswahl.")
+    if len(set(payload.ranking)) != 7 or len(set(payload.issues)) != len(payload.issues):
+        raise HTTPException(status_code=422, detail="Doppelte Auswahl.")
+    if not await survey_eligible(auth):
+        raise HTTPException(status_code=403, detail="Umfrage noch nicht verfügbar.")
+    try:
+        await feedback_db.create_feedback(
+            category="general", title="LANIS-Umfrage v1", page=None,
+            submitter_user_id=auth.user_id, survey="experience-v1",
+            details=(
+                f"Design {payload.design}/10 · Tempo {payload.speed}/10 · Bedienung {payload.usability}/10\n"
+                f"Übersichtlichkeit {payload.clarity}/10 · Zuverlässigkeit {payload.reliability}/10\n"
+                f"Gesamtzufriedenheit {payload.satisfaction}/10\n"
+                f"Rangfolge: {' > '.join(payload.ranking)}\n"
+                f"Probleme: {', '.join(payload.issues)}\n"
+                f"Kritik: {payload.comment.strip() or '–'}"
+            ),
+        )
+    except IntegrityError:
+        if not await feedback_db.survey_completed(auth.user_id):
+            raise
+    return {"success": True}
+
+
 @app.post("/feedback")
 async def submit_feedback(
     payload: FeedbackSubmissionRequest,
