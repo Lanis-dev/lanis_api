@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import re
 from io import BytesIO
 from typing import Annotated, Any
 
@@ -14,6 +15,26 @@ from .agent_schedules import calendar_event, calendar_views, exam_schedule
 
 Identifier = Annotated[str, Field(min_length=1, max_length=200)]
 Text = Annotated[str, Field(min_length=1, max_length=5000)]
+
+
+def profile_class(result):
+    if not isinstance(result, dict) or result.get("success") is not True:
+        return {"success": False, "error": "PROFILE_UNAVAILABLE"}
+
+    # Portal fields are free text. Only pass recognizable class codes through.
+    data = result.get("data")
+    code = None
+    if isinstance(data, dict):
+        value = data.get("klasse") or data.get("class") or data.get("Klasse")
+        if isinstance(value, str) and re.fullmatch(
+            r"(?:0?[1-9]|1[0-3])[ ]?[a-zA-Z]?|[Ee][12]?|[Qq][1-4]", value.strip()
+        ):
+            code = value.strip()
+    return {
+        "success": True,
+        "class": code,
+        "privacy_notice": "Other profile fields are withheld for privacy.",
+    }
 
 
 def portal_lesson_defaults(plan, lesson_date, period):
@@ -240,9 +261,9 @@ def register_tools(tool, run):
             ),
         )
 
-    @tool("profile:personal:read", title="Read personal school profile")
+    @tool("profile:personal:read", title="Read class code", project=profile_class)
     async def lanis_profile() -> dict[str, Any]:
-        """Signed-in user’s Schulportal profile, identity and class information. Use to establish which student or class school-wide data applies to. Returns own-account profile data."""
+        """Read the class code only when needed to match class-specific notices or substitutions. A null class means no usable code is available. Other profile fields are withheld."""
         from .api import get_user_data
 
         return await run("profile:personal:read", lambda auth: get_user_data(auth=auth))
