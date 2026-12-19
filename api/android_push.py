@@ -89,6 +89,8 @@ def send_android_push(subscription: dict[str, Any], payload: dict[str, Any]) -> 
     # A data message reaches our native service even with the WebView closed.
     # It displays the notification immediately, then schedules widget refresh.
     data = {key: str(payload.get(key) or "")[:limit] for key, limit in (("title", 100), ("body", 350), ("url", 200), ("tag", 100))}
+    if payload.get("sender"):
+        data["sender"] = str(payload["sender"])[:100]
     data["binding"] = subscription["keys"]["auth"]
     response = observed_http(requests.post,
         f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",

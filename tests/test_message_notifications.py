@@ -933,6 +933,7 @@ def test_message_poll_baselines_then_notifies_on_a_changed_conversation(monkeypa
             {
                 "title": "Neue Nachricht in Lanis",
                 "body": "Herr Müller: Klausur",
+                "sender": "Herr Müller",
                 "url": "/messages?conversation=conversation-1",
                 "tag": "lanis-messages-conversation-1",
             }
@@ -961,6 +962,7 @@ def test_message_poll_rechecks_preferences_before_delivery(monkeypatch):
         return [{"endpoint": "https://push.example/subscription", "keys": {}}]
 
     async def send_push(_user_id, deliveries, **_kwargs):
+        assert all("sender" not in payload for _, payload in deliveries.values())
         sent_bodies.extend(payload["body"] for _subscription, payload in deliveries.values())
         return {endpoint: "delivered" for endpoint in deliveries}
 

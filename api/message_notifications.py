@@ -423,6 +423,7 @@ def _apply_preview_preference(
     for queued in pending_deliveries.values():
         for payload in queued:
             payload["body"] = "Du hast neue Nachrichten."
+            payload.pop("sender", None)
 
 
 def push_configured() -> bool:
@@ -772,6 +773,8 @@ async def check_user_messages(
             "url": f"/messages?conversation={quote(changed_ids[0])}",
             "tag": f"lanis-messages-{changed_ids[0]}",
         }
+        if len(changed_ids) == 1 and current_user.get("show_preview", True):
+            payload["sender"] = first["sender"]
         for endpoint in subscriptions_by_endpoint:
             pending_deliveries[endpoint] = [payload]
 
