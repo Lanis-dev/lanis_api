@@ -98,9 +98,10 @@ BEGIN
     DELETE FROM mcp_event_checkpoints WHERE subscription_id=OLD.id;
     DELETE FROM mcp_event_outbox WHERE subscription_id=OLD.id;
 END;
-CREATE TRIGGER IF NOT EXISTS mcp_event_last_session AFTER DELETE ON refresh_tokens
+CREATE TRIGGER IF NOT EXISTS mcp_event_last_session_epoch AFTER DELETE ON refresh_tokens
 WHEN NOT EXISTS (SELECT 1 FROM refresh_tokens WHERE user_id=OLD.user_id AND expires_at>CURRENT_TIMESTAMP)
 BEGIN
+    UPDATE agent_grants SET session_epoch=session_epoch+1 WHERE user_id=OLD.user_id;
     DELETE FROM mcp_event_subscriptions WHERE user_id=OLD.user_id;
 END;
 CREATE TRIGGER IF NOT EXISTS mcp_event_pause AFTER UPDATE ON notification_preferences
@@ -267,8 +268,10 @@ async def change_subscription(grant, method, params):
         now = time.time()
         expires = now + ttl / 1000
         if not await store.one(
-            db, "SELECT 1 FROM refresh_tokens WHERE user_id=? AND expires_at>? LIMIT 1",
-            (user_id, datetime.now(timezone.utc).replace(tzinfo=None)),
+            db,
+            """SELECT 1 FROM refresh_tokens r JOIN agent_grants g ON g.user_id=r.user_id
+               WHERE r.user_id=? AND g.id=? AND g.session_epoch=? AND r.expires_at>? LIMIT 1""",
+            (user_id, grant_id, grant["session_epoch"], datetime.now(timezone.utc).replace(tzinfo=None)),
         ):
             raise RPCError(-32001, "Connection revoked")
         if not await grant_allows(db, user_id, grant_id, name):
@@ -528,7 +531,9 @@ async def deliver_claim(job):
             key[1], key[0], json.loads(job["payload"]), keys
         )
         try:
-            status, _ = await webhooks.post(callback["url"], body, headers)
+            status, _ = await webhooks.post(
+                callback["url"], body, headers, expires=sub["expires"]
+            )
             retry = status in (408, 425, 429) or 500 <= status < 600
         except webhooks.CallbackError as error:
             status = None

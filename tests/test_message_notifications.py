@@ -1615,9 +1615,11 @@ def test_shared_dsb_observation_keeps_its_original_fetch_time(monkeypatch):
         observed[user_id] = await get_dsb_plan(user["school_id"])
         first_observation.set()
 
-    async def load(school_id):
+    def load(school_id):
         fetched.append(school_id)
-        return next(clock), {"success": True}
+        result = asyncio.get_running_loop().create_future()
+        result.set_result((next(clock), {"success": True}))
+        return result
 
     monkeypatch.setattr(notifications, "get_enabled_notification_users", users)
     monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", session)
@@ -1654,3 +1656,36 @@ def test_dsb_observation_starts_inside_school_lock(monkeypatch):
         dsb_get_substitution_plan=lambda *_: {"success": False}, close=lambda: None,
     ))
     assert asyncio.run(lanis_api._refresh_school_dsb_plan("test")) == (123.0, {"success": False})
+
+def test_native_class_matching_normalizes_grade_padding():
+    entry = {"klasse": "08A | 09 B;10c"}
+    for label in ("8A", "09b", "10 C"):
+        assert notifications._entry_matches_classes(entry, [label])
+    assert not notifications._entry_matches_classes(entry, ["8B"])
+
+
+def test_mcp_only_accounts_leave_polling_capacity_for_push(monkeypatch):
+    async def scenario():
+        push_started = asyncio.Event()
+        users = [{"user_id": f"event-{i}", "mcp_only": True} for i in range(4)]
+        users.append({"user_id": "push"})
+
+        async def enabled():
+            return users
+
+        async def session(user_id):
+            return {"user_id": user_id}
+
+        async def check(user, _client):
+            if user.get("mcp_only"):
+                await push_started.wait()
+            else:
+                push_started.set()
+
+        monkeypatch.setattr(notifications, "get_enabled_notification_users", enabled)
+        monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", session)
+        monkeypatch.setattr(notifications, "check_user_messages", check)
+        await asyncio.wait_for(notifications.run_message_notification_cycle(None), 2)
+        assert push_started.is_set()
+
+    asyncio.run(scenario())

@@ -102,11 +102,14 @@ def public_address(value):
     )
 
 
-async def post(url, body, headers, *, verification=False):
+async def post(url, body, headers, *, verification=False, expires=None):
     target = target_url(url)
+    timeout = 10 if expires is None else min(10, expires - time.time())
+    if timeout <= 0:
+        raise CallbackError("expired")
     try:
         return await asyncio.wait_for(
-            _post(target, body, headers, verification=verification), timeout=10
+            _post(target, body, headers, verification=verification, expires=expires), timeout=timeout
         )
     except (asyncio.TimeoutError, httpx.TimeoutException):
         raise CallbackError("timeout") from None
@@ -114,7 +117,7 @@ async def post(url, body, headers, *, verification=False):
         raise CallbackError("connection_failed") from None
 
 
-async def _post(target, body, headers, *, verification):
+async def _post(target, body, headers, *, verification, expires):
     records = await asyncio.get_running_loop().getaddrinfo(
         target.raw_host.decode("ascii").strip("[]"),
         443,
@@ -140,6 +143,8 @@ async def _post(target, body, headers, *, verification):
                 },
             )
             try:
+                if expires is not None and time.time() >= expires:
+                    raise CallbackError("expired")
                 response = await transport.handle_async_request(request)
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 if index == len(addresses) - 1:

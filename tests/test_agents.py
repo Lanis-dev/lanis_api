@@ -2653,7 +2653,8 @@ def test_submission_tool_inventory_matches_mcp():
         assert tool.output_schema is not None, name
 
 
-def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monkeypatch):
+@pytest.mark.parametrize("keep_session", [False, True])
+def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monkeypatch, keep_session):
     import hmac
     import json
     from datetime import datetime, timedelta, timezone
@@ -2670,7 +2671,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
     rotated_id = None
     replacing_id = None
 
-    async def receiver(url, body, headers, *, verification=False):
+    async def receiver(url, body, headers, *, verification=False, expires=None):
         payload = json.loads(body)
         if url == "https://receiver.example/wrong":
             assert verification
@@ -2817,8 +2818,13 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                 await db.execute("UPDATE notification_preferences SET messages_enabled=1, vertretungsplan_class_mode='own'")
             await poll(0)
             assert not await mcp_events.deliver_batch(limit=1)
+            stale_start = time.time()
             await auth_db.save_notification_preferences(user_id, {"enabled": False})
             await auth_db.save_notification_preferences(user_id, {"enabled": True, "vertretungsplan_enabled": True})
+            await mcp_events.record_poll(user_id, mcp_events.MESSAGE, "messages", {}, started_at=stale_start)
+            await mcp_events.record_poll(user_id, mcp_events.TIMETABLE, "native", {}, started_at=stale_start)
+            async with store.database() as db:
+                assert not await store.one(db, "SELECT 1 FROM mcp_event_checkpoints")
             portal.revision += 1
             portal.periods["7B"] += 1
             await poll(1)
@@ -2936,13 +2942,21 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             async def logout_during_verification(*args, **kwargs):
                 reply = await receiver(*args, **kwargs)
                 session = await auth_db.get_refresh_token_by_user_id(user_id)
+                if keep_session:
+                    await auth_db.store_refresh_token(user_id, "5201", "alice", "synthetic")
                 await auth_db.delete_refresh_token_by_session_id(session["session_id"])
+                if not keep_session:
+                    await auth_db.store_refresh_token(user_id, "5201", "alice", "synthetic")
                 return reply
 
             monkeypatch.setattr(event_webhooks, "post", logout_during_verification)
-            assert (await rpc("events/subscribe", message)).json()["error"]["code"] == -32001
-            async with store.database() as db:
-                assert not await store.one(db, "SELECT 1 FROM mcp_event_subscriptions")
+            response = (await rpc("events/subscribe", message)).json()
+            if keep_session:
+                assert response["result"]["id"]
+            else:
+                assert response["error"]["code"] == -32001
+                async with store.database() as db:
+                    assert not await store.one(db, "SELECT 1 FROM mcp_event_subscriptions")
 
     asyncio.run(scenario())
 
@@ -2976,7 +2990,7 @@ def test_mcp_event_delivery_ordering_with_grant_revocation(environment, monkeypa
                     assert await store.one(db, "SELECT id FROM mcp_event_subscriptions WHERE id='sub'")
             yield
 
-    async def receiver(url, body, headers, *, verification=False):
+    async def receiver(url, body, headers, *, verification=False, expires=None):
         if headers["X-MCP-Subscription-Id"] == "other-sub":
             other_callback.set()
             return 204, b""

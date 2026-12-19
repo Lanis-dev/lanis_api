@@ -15,6 +15,7 @@ import re
 import threading
 import time as wall_time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, time, timedelta
 from html import unescape
 from typing import Any, Awaitable, Callable, Dict, List, Tuple
@@ -43,6 +44,7 @@ from .auth_db import (
 )
 
 from .dashboard_notifications import dsb_plan_items
+from .timetable_substitutions import class_tokens
 from .message_read_state import overlay_headers
 
 logger = logging.getLogger("message_notifications")
@@ -158,11 +160,8 @@ def _entry_classes(entry: Dict[str, Any]) -> List[str]:
 
 
 def _entry_matches_classes(entry: Dict[str, Any], selected_classes: List[str]) -> bool:
-    selected = {_normalized_class(value) for value in selected_classes if _plain_text(value)}
-    if not selected:
-        return False
-    entry_classes = {_normalized_class(value) for value in _entry_classes(entry)}
-    return bool(selected & entry_classes)
+    selected = class_tokens(",".join(_plain_text(value) for value in selected_classes))
+    return bool(selected & class_tokens(",".join(_entry_classes(entry))))
 
 
 def _vertretungsplan_entry_signature(entry: Dict[str, Any], day: Dict[str, Any]) -> str:
@@ -1077,17 +1076,19 @@ async def run_message_notification_cycle(
     """Run one bounded polling cycle for all enabled users."""
     users = await get_enabled_notification_users()
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_USER_POLLS)
-    dsb_plans: Dict[str, asyncio.Task[DsbPlanObservation]] = {}
+    # Keep at least half the polling slots available for existing push users.
+    event_slots = asyncio.Semaphore(max(1, MAX_CONCURRENT_USER_POLLS // 2))
+    dsb_plans: Dict[str, asyncio.Future[DsbPlanObservation]] = {}
 
     async def load_dsb_plan(school_id: str) -> DsbPlanObservation:
         if not get_dsb_plan or not school_id:
             return wall_time.time(), None
         if school_id not in dsb_plans:
-            dsb_plans[school_id] = asyncio.create_task(get_dsb_plan(school_id))
+            dsb_plans[school_id] = asyncio.ensure_future(get_dsb_plan(school_id))
         return await dsb_plans[school_id]
 
     async def check_with_limit(user: Dict[str, Any]) -> None:
-        async with semaphore:
+        async with (event_slots if user.get("mcp_only") else nullcontext()), semaphore:
             try:
                 # Keep polling inside the account deletion barrier. The user list is a
                 # snapshot, so re-check the persisted account after acquiring

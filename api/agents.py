@@ -766,4 +766,4 @@ async def authenticate(raw):
         and not await auth_db.get_refresh_token_by_user_id(row["user_id"])
     ):
         return None
-    return dict(id=row["id"], user_id=row["user_id"], **json.loads(row["data"]))
+    return dict(id=row["id"], user_id=row["user_id"], session_epoch=row["session_epoch"], **json.loads(row["data"]))

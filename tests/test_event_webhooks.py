@@ -166,3 +166,22 @@ def test_callback_falls_back_only_when_connection_fails(
         assert hosts == expected_hosts
 
     asyncio.run(scenario())
+
+
+def test_expiry_during_dns_prevents_post(monkeypatch):
+    async def scenario():
+        clock = iter((1.0, 3.0))
+        monkeypatch.setattr(event_webhooks, "time", type("Clock", (), {"time": lambda: next(clock)}))
+
+        async def resolve(*args, **kwargs):
+            return [(None, None, None, None, ("1.1.1.1", 443))]
+
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+        monkeypatch.setattr(
+            event_webhooks.httpx, "AsyncHTTPTransport",
+            lambda **kwargs: httpx.MockTransport(lambda request: pytest.fail("expired POST")),
+        )
+        with pytest.raises(event_webhooks.CallbackError, match="expired"):
+            await event_webhooks.post("https://receiver.example/hook", b"{}", {}, expires=2.0)
+
+    asyncio.run(scenario())
