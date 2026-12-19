@@ -679,14 +679,13 @@ async def check_user_messages(
         return False
 
     subscriptions = await get_push_subscriptions(user_id)
-    has_events = await mcp_events.has_subscribers(user_id, mcp_events.MESSAGE)
-    if not subscriptions and not has_events:
+    if not subscriptions and mcp_events.MESSAGE not in user.get("mcp_events", ()):
         return False
-    started_at = wall_time.time()
 
     try:
         session_data = await get_client(user_id)
         client = getattr(session_data, "client", session_data)
+        started_at = wall_time.time()
         result = await run_in_threadpool(client.nachrichten_get_headers, "All", 0)
         result = await overlay_headers(user_id, result)
     except Exception as error:
@@ -782,7 +781,7 @@ async def check_user_messages(
         for endpoint in subscriptions_by_endpoint:
             pending_deliveries[endpoint] = [payload]
 
-    if has_events:
+    if mcp_events.enabled():
         try:
             await mcp_events.record_poll(
                 user_id, mcp_events.MESSAGE, "messages",
@@ -932,7 +931,7 @@ async def check_user_vertretungsplan(
     subscriptions = await get_push_subscriptions(user_id)
     has_events = (
         str(user.get("vertretungsplan_class_mode") or "own") == "own"
-        and await mcp_events.has_subscribers(user_id, mcp_events.TIMETABLE)
+        and mcp_events.TIMETABLE in user.get("mcp_events", ())
     )
     if not subscriptions and not has_events:
         return False
@@ -989,7 +988,11 @@ async def check_user_vertretungsplan(
     next_state = dict(previous_state)
     if native_checked_at is not None:
         next_state["checked_at"] = native_checked_at
-    native_available = native_checked_at is not None and bool(plan_result.get("success"))
+    native_available = (
+        native_checked_at is not None
+        and plan_result.get("success")
+        and plan_result.get("available", True)
+    )
     if not (native_available or dsb_available):
         if native_checked_at is not None:
             await save_vertretungsplan_notification_state(user_id, next_state)
@@ -1012,7 +1015,7 @@ async def check_user_vertretungsplan(
             return False
 
     scope = _vertretungsplan_scope(current_user, own_class)
-    emit_mcp_events = scope["mode"] == "own" and (has_events or bool(subscriptions))
+    emit_mcp_events = scope["mode"] == "own"
     native_changed = dsb_changed = False
     if native_available:
         snapshot, details = build_vertretungsplan_snapshot(plan_result, current_user, own_class)

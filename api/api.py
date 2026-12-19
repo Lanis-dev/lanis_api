@@ -67,7 +67,7 @@ load_dotenv()
 
 from schulportal_hessen.base import SchulportalHessenAPI
 
-from . import observability
+from . import mcp_events, observability
 from .analytics_routes import router as analytics_router, register_request_diagnostics
 from .agents import router as agents_router
 from .hosted_agents import router as hosted_agents_router
@@ -1285,7 +1285,10 @@ async def serialize_account_requests(request: Request, call_next):
     except Exception:
         # Let the normal auth dependency return the appropriate error response.
         return await call_next(request)
-    lifecycle_lock = (await account_lifecycle_lock(user_id)).shared()
+    lifecycle_lock = await account_lifecycle_lock(user_id)
+    # Logout must drain active callbacks before revoking the last session.
+    if request.url.path != "/logout" or not mcp_events.enabled():
+        lifecycle_lock = lifecycle_lock.shared()
     await lifecycle_lock.acquire()
     try:
         stored = await get_refresh_token_by_session_id(payload.get('jti') or '')
@@ -1549,7 +1552,7 @@ _existing_lifespan = app.router.lifespan_context
 async def _agents_lifespan(application):
     async with _existing_lifespan(application):
         async with mcp.session_manager.run():
-            from . import hosted_agents, mcp_events, signal
+            from . import hosted_agents, signal
             background = [asyncio.create_task(hosted_agents.scheduler())]
             if mcp_events.enabled():
                 background.append(asyncio.create_task(mcp_events.delivery_worker()))

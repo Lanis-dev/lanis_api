@@ -9,13 +9,6 @@ import secrets
 import time
 from datetime import datetime, timezone
 
-import aiosqlite
-from mcp.shared.version import SUPPORTED_PROTOCOL_VERSIONS
-from mcp.types import JSONRPCRequest
-from pydantic import ValidationError
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
-
 from . import agent_store as store
 from . import auth_db
 from . import event_webhooks as webhooks
@@ -80,6 +73,7 @@ CREATE TABLE IF NOT EXISTS mcp_event_subscriptions (
 );
 CREATE INDEX IF NOT EXISTS mcp_event_subscriptions_user ON mcp_event_subscriptions(user_id);
 CREATE INDEX IF NOT EXISTS mcp_event_subscriptions_grant ON mcp_event_subscriptions(grant_id);
+CREATE INDEX IF NOT EXISTS mcp_event_expiry ON mcp_event_subscriptions(expires);
 CREATE TABLE IF NOT EXISTS mcp_event_checkpoints (
     subscription_id TEXT NOT NULL, source TEXT NOT NULL,
     observed REAL NOT NULL, scope TEXT NOT NULL, revisions TEXT NOT NULL,
@@ -189,6 +183,8 @@ async def change_subscription(grant, method, params):
         or delivery.get("mode") != "webhook"
     ):
         raise RPCError(-32602, "Invalid event, arguments, or delivery mode")
+    if subscribing and (EVENTS[name][0] not in grant["scopes"] or is_demo_user(grant["user_id"])):
+        raise RPCError(-32001, "Event permission required")
     raw_url = delivery.get("url")
     try:
         webhooks.target_url(raw_url)
@@ -312,82 +308,7 @@ async def dispatch(grant, method, params):
             if not is_demo_user(grant["user_id"])
             else []
         }
-    name = params.get("name")
-    if (
-        method == "events/subscribe"
-        and isinstance(name, str)
-        and name in EVENTS
-        and (EVENTS[name][0] not in grant["scopes"] or is_demo_user(grant["user_id"]))
-    ):
-        raise RPCError(-32001, "Event permission required")
-    # Filters only narrow a privately sourced stream for this authenticated grant.
     return await change_subscription(grant, method, params)
-
-
-async def route(app, security, identity, scope, receive, send):
-    """Handle the extension inside FastMCP's bearer middleware."""
-    if scope["method"] != "POST":
-        return await app(scope, receive, send)
-    request = Request(scope, receive)
-    raw = await request.body()  # The route is wrapped with the SDK's body size limit.
-
-    async def replay():
-        return {"type": "http.request", "body": raw, "more_body": False}
-
-    try:
-        message = json.loads(raw)
-    except (ValueError, RecursionError):
-        message = None
-    if (
-        not isinstance(message, dict)
-        or not isinstance(message.get("method"), str)
-        or message["method"] not in METHODS
-    ):
-        return await app(scope, replay, send)
-    denied = await security.validate_request(request, is_post=True)
-    if (
-        denied is None
-        and request.headers.get("content-type", "").split(";")[0].strip()
-        != "application/json"
-    ):
-        denied = Response(status_code=415)
-    if denied is None and not any(
-        item.strip().startswith("application/json")
-        for item in request.headers.get("accept", "").split(",")
-    ):
-        denied = Response(status_code=406)
-    version = request.headers.get("mcp-protocol-version")
-    if (
-        denied is None
-        and version is not None
-        and version not in SUPPORTED_PROTOCOL_VERSIONS
-    ):
-        denied = Response(status_code=400)
-    if denied is not None:
-        return await denied(scope, receive, send)
-    try:
-        rpc = JSONRPCRequest.model_validate(message)
-    except ValidationError:
-        if "id" not in message and message.get("jsonrpc") == "2.0":
-            return await Response(status_code=202)(scope, receive, send)
-        return await JSONResponse(
-            {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32600, "message": "Invalid Request"},
-            },
-            status_code=400,
-        )(scope, receive, send)
-    envelope = {"jsonrpc": "2.0", "id": rpc.id}
-    try:
-        try:
-            grant = await identity()
-        except ValueError:
-            raise RPCError(-32001, "Connection revoked") from None
-        envelope["result"] = await dispatch(grant, rpc.method, rpc.params or {})
-    except RPCError as error:
-        envelope["error"] = error.error
-    return await JSONResponse(envelope)(scope, receive, send)
 
 
 async def record_poll(
@@ -398,41 +319,33 @@ async def record_poll(
     Revisions map allowed resource IDs to stable hashes. When provided, eligible
     selects the entries that can wake the subscriber, such as unread messages.
     """
-    if not enabled():
-        return
     now = time.time()
     id_field = EVENTS[name][1]["payloadSchema"]["required"][0]
     revisions = {key: value for key, value in revisions.items() if identifier(key)}
     async with store.database(True) as db:
         async with db.execute(
-            """SELECT * FROM mcp_event_subscriptions
-               WHERE user_id=? AND name=? AND created<=? AND expires>?""",
-            (user_id, name, started_at, now),
+            """SELECT s.id, s.created, s.filter_id, g.data, c.scope, c.revisions
+               FROM mcp_event_subscriptions s
+               JOIN notification_preferences p ON p.user_id=s.user_id
+               JOIN agent_grants g ON g.id=s.grant_id AND g.user_id=s.user_id AND NOT g.revoked
+               LEFT JOIN mcp_event_checkpoints c ON c.subscription_id=s.id AND c.source=?
+               WHERE s.user_id=? AND s.name=? AND s.created<=? AND s.expires>?
+                 AND (c.observed IS NULL OR c.observed<?)
+                 AND p.enabled AND CASE WHEN s.name=?
+                     THEN p.messages_enabled
+                     ELSE p.vertretungsplan_enabled AND p.vertretungsplan_class_mode='own'
+                 END""",
+            (source, user_id, name, started_at, now, started_at, MESSAGE),
         ) as cursor:
             subscriptions = await cursor.fetchall()
         for sub in subscriptions:
-            if not await grant_allows(db, user_id, sub["grant_id"], name):
-                await db.execute(
-                    "DELETE FROM mcp_event_subscriptions WHERE id=?", (sub["id"],)
-                )
-                continue
-            key = sub["id"], source
-            checkpoint = await store.one(
-                db,
-                "SELECT * FROM mcp_event_checkpoints WHERE subscription_id=? AND source=?",
-                key,
-            )
-            if checkpoint and checkpoint["observed"] >= started_at:
+            if EVENTS[name][0] not in json.loads(sub["data"])["scopes"]:
                 continue
             current = revisions
-            if sub["filter_id"] is not None:
-                current = {
-                    item: revision
-                    for item, revision in revisions.items()
-                    if item == sub["filter_id"]
-                }
-            if checkpoint and checkpoint["scope"] == scope:
-                previous = json.loads(checkpoint["revisions"])
+            if (item := sub["filter_id"]) is not None:
+                current = {item: revisions[item]} if item in revisions else {}
+            if sub["scope"] == scope:
+                previous = json.loads(sub["revisions"])
                 events = []
                 for resource_id, revision in current.items():
                     if previous.get(resource_id) == revision or (
@@ -461,7 +374,7 @@ async def record_poll(
                 """INSERT INTO mcp_event_checkpoints VALUES (?,?,?,?,?)
                    ON CONFLICT(subscription_id,source) DO UPDATE SET
                    observed=excluded.observed, scope=excluded.scope, revisions=excluded.revisions""",
-                (*key, started_at, scope, canonical(current)),
+                (sub["id"], source, started_at, scope, canonical(current)),
             )
 
 
@@ -477,6 +390,15 @@ async def remove_unpermitted_subscriptions(db, grant_id, scopes):
 async def claim_deliveries(limit):
     """Claim the oldest due events, with at most one per grant in a batch."""
     now = time.time()
+    # Avoid taking SQLite's writer lock on idle ticks. Recheck under the lock below.
+    async with store.database() as db:
+        if not await store.one(
+            db,
+            """SELECT 1 WHERE EXISTS (SELECT 1 FROM mcp_event_outbox WHERE due<=?)
+                          OR EXISTS (SELECT 1 FROM mcp_event_subscriptions WHERE expires<=?)""",
+            (now, now),
+        ):
+            return []
     async with store.database(True) as db:
         await prune(db, now)
         await db.execute(
@@ -589,20 +511,3 @@ async def delivery_worker():
         except Exception:  # noqa: BLE001 - keep the worker alive without logging callback data
             logger.error("MCP event delivery cycle failed")
         await asyncio.sleep(5)
-
-
-async def has_subscribers(user_id, name):
-    if not enabled():
-        return False
-    try:
-        async with store.database() as db:
-            return bool(
-                await store.one(
-                    db,
-                    "SELECT 1 FROM mcp_event_subscriptions WHERE user_id=? AND name=? AND expires>? LIMIT 1",
-                    (user_id, name, time.time()),
-                )
-            )
-    except aiosqlite.Error:
-        logger.error("MCP subscriber lookup failed")
-        return False

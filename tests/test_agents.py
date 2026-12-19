@@ -2722,6 +2722,9 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             assert "events" not in (await rpc("initialize", init)).json()["result"]["capabilities"]
             monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
             assert (await rpc("initialize", init)).json()["result"]["capabilities"]["events"] == {}
+            for accept in ("application/jsonp", "application/json;q=0, text/event-stream"):
+                assert (await rpc("events/list", Accept=accept)).status_code == 406
+            assert (await rpc("events/list", Accept="application/json; q=0.5")).status_code == 200
             assert (await rpc("events/list", auth=None)).status_code == 401
             assert (await rpc("events/list", Origin="https://invalid.example")).status_code == 403
             assert (await rpc("events/list", auth=denied)).json()["result"] == {"events": []}
@@ -2762,6 +2765,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
 
             class Portal:
                 revision = 1
+                available = True
                 periods = {"7B": 1, "8A": 1}
 
                 def nachrichten_get_headers(self, *_):
@@ -2772,6 +2776,8 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                     ]}
 
                 def vertretungsplan_get_plan(self, _):
+                    if not self.available:
+                        return {"success": True, "available": False, "days": []}
                     return {"success": True, "days": [{"date": "2026-12-02", "substitutions": [
                         {"klasse": klass, "stunde": str(period), "fach": "synthetic private data"}
                         for klass in ("7B", "8A") for period in range(1, self.periods[klass] + 1)
@@ -2785,8 +2791,10 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             async def get_client(_):
                 return SimpleNamespace(client=portal)
 
-            prefs = {"user_id": HEAD["X-Session-Token"], "enabled": True,
-                     "messages_enabled": True, "vertretungsplan_enabled": True}
+            user_id = HEAD["X-Session-Token"]
+            await auth_db.save_notification_preferences(user_id, {"enabled": True, "vertretungsplan_enabled": True})
+            prefs, = await auth_db.get_enabled_notification_users()
+            assert prefs["mcp_events"] == {mcp_events.MESSAGE, mcp_events.TIMETABLE}
             day = datetime(2026, 12, 2, 10, tzinfo=ZoneInfo("Europe/Berlin"))
             async def dsb_plan(_):
                 return time.time(), {"success": True, "tables": [{
@@ -2800,6 +2808,13 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                 await notifications.check_user_messages(prefs, get_client, now=when)
                 await notifications.check_user_vertretungsplan(prefs, get_client, now=when, get_dsb_plan=dsb_plan)
 
+            # A stale polling snapshot must not override a preference change.
+            async with store.database(True) as db:
+                await db.execute("UPDATE notification_preferences SET messages_enabled=0, vertretungsplan_class_mode='all'")
+            await poll(-1)
+            async with store.database(True) as db:
+                assert not await store.one(db, "SELECT 1 FROM mcp_event_checkpoints")
+                await db.execute("UPDATE notification_preferences SET messages_enabled=1, vertretungsplan_class_mode='own'")
             await poll(0)
             assert not await mcp_events.deliver_batch(limit=1)
             portal.periods["8A"] += 1
@@ -2857,13 +2872,16 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             assert (await rpc("events/unsubscribe", message, auth=bob)).json()["result"] == {}
             assert not await mcp_events.deliver_batch(limit=1)
 
+            portal.available = False
             await poll(4)
-            assert not await mcp_events.deliver_batch(limit=1)
-            portal.periods["7B"] -= 1
+            portal.available = True
             await poll(5)
             assert not await mcp_events.deliver_batch(limit=1)
-            portal.periods["7B"] += 1
+            portal.periods["7B"] -= 1
             await poll(6)
+            assert not await mcp_events.deliver_batch(limit=1)
+            portal.periods["7B"] += 1
+            await poll(7)
             for _ in range(2):
                 assert await mcp_events.deliver_batch(limit=1)
                 payload = callbacks[-1][0]
@@ -2998,5 +3016,14 @@ def test_mcp_event_delivery_ordering_with_grant_revocation(environment, monkeypa
             assert (await revoke).status_code == 200
             assert await agents.authenticate(token) is None
             assert not await mcp_events.deliver_batch(limit=1)
+
+    asyncio.run(scenario())
+
+def test_idle_mcp_delivery_does_not_request_a_writer(environment):
+    from api import mcp_events
+
+    async def scenario():
+        async with store.database(True):
+            assert not await asyncio.wait_for(mcp_events.deliver_batch(), 2)
 
     asyncio.run(scenario())
