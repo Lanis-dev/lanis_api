@@ -203,3 +203,38 @@ def test_query_token_app_launch_request_uses_account_lifecycle_lock(monkeypatch)
         await api_module.serialize_account_requests(request, call_next)
 
     asyncio.run(scenario())
+
+
+def test_logout_waits_for_active_mcp_delivery(tmp_path, monkeypatch):
+    import httpx
+
+    async def scenario():
+        monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
+        monkeypatch.setattr(auth_db, "DB_PATH", str(tmp_path / "auth.db"))
+        monkeypatch.setattr(auth_db, "_lock", asyncio.Lock())
+        await auth_db.initialize()
+        user = "5201:student"
+        refresh = await auth_db.store_refresh_token(user, "5201", "student", "secret")
+        session = await auth_db.get_refresh_token(refresh)
+        token = api_module.sessions.create_access_token(user, "5201", "student", session["session_id"])
+        lock = api_module.mcp_events.callback_gate(user)
+        waiting = asyncio.Event()
+        acquire = lock.acquire
+
+        async def observe_logout():
+            waiting.set()
+            await acquire()
+
+        monkeypatch.setattr(lock, "acquire", observe_logout)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api_module.app), base_url="http://test") as client:
+            # An unrelated file stream can remain active through logout.
+            async with (await account_lifecycle_lock(user)).shared():
+                async with lock.shared():
+                    logout = asyncio.create_task(client.post("/logout", headers={"X-Session-Token": token}))
+                    await asyncio.wait_for(waiting.wait(), 2)
+                    assert not logout.done()
+                    assert await auth_db.get_refresh_token(refresh)
+                assert (await asyncio.wait_for(logout, 2)).status_code == 200
+            assert await auth_db.get_refresh_token(refresh) is None
+
+    asyncio.run(scenario())

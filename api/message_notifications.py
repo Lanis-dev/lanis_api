@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import threading
+import time as wall_time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
 from html import unescape
@@ -20,9 +21,11 @@ from typing import Any, Awaitable, Callable, Dict, List, Tuple
 from urllib.parse import quote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
+import aiosqlite
 import requests
 from fastapi.concurrency import run_in_threadpool
 
+from . import mcp_events
 from .android_push import (
     AndroidPushError,
     android_push_configured,
@@ -60,7 +63,8 @@ NOTIFICATION_POLL_INTERVAL_MINUTES = 15
 
 DSB_POLL_START = time(7)
 DSB_POLL_END = time(16)
-DsbPlanLoader = Callable[[str], Awaitable[Dict[str, Any] | None]]
+DsbPlanObservation = Tuple[float, Dict[str, Any] | None]
+DsbPlanLoader = Callable[[str], Awaitable[DsbPlanObservation]]
 PERMANENT_PUSH_STATUS_CODES = frozenset({404, 410})
 MESSAGE_PUSH_TTL_SECONDS = 24 * 60 * 60
 PLAN_PUSH_TTL_SECONDS = 60 * 60
@@ -674,12 +678,13 @@ async def check_user_messages(
         return False
 
     subscriptions = await get_push_subscriptions(user_id)
-    if not subscriptions:
+    if not subscriptions and mcp_events.MESSAGE not in user.get("mcp_events", ()):
         return False
 
     try:
         session_data = await get_client(user_id)
         client = getattr(session_data, "client", session_data)
+        started_at = wall_time.time()
         result = await run_in_threadpool(client.nachrichten_get_headers, "All", 0)
         result = await overlay_headers(user_id, result)
     except Exception as error:
@@ -775,6 +780,17 @@ async def check_user_messages(
         for endpoint in subscriptions_by_endpoint:
             pending_deliveries[endpoint] = [payload]
 
+    if mcp_events.enabled():
+        try:
+            await mcp_events.record_poll(
+                user_id, mcp_events.MESSAGE, "messages",
+                {item: hashlib.sha256(revision.encode()).hexdigest()
+                 for item, revision in current_snapshot.items()},
+                started_at=started_at, eligible=unread_ids,
+            )
+        except aiosqlite.Error:
+            logger.error("MCP message event recording failed")
+
     deliveries = {
         endpoint: (subscriptions_by_endpoint[endpoint], queued[-1])
         for endpoint, queued in pending_deliveries.items()
@@ -809,6 +825,7 @@ async def _deliver_plan_updates(
     subscriptions: List[Dict[str, Any]],
     *,
     dsb: bool = False,
+    event_poll_started: float | None = None,
     invalidate_cache: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> Tuple[Dict[str, Any], bool]:
     previous_entries = previous_state.get("entries")
@@ -846,6 +863,19 @@ async def _deliver_plan_updates(
         }
         for endpoint in subscriptions_by_endpoint:
             pending_deliveries[endpoint] = [payload]
+
+    if event_poll_started is not None and mcp_events.enabled():
+        source = "dsb" if dsb else "native"
+        try:
+            await mcp_events.record_poll(
+                user_id, mcp_events.TIMETABLE, source,
+                {hashlib.sha256(f"{source}:{item}".encode()).hexdigest(): item
+                 for item in snapshot},
+                started_at=event_poll_started,
+                scope=hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest(),
+            )
+        except aiosqlite.Error:
+            logger.error("MCP substitution event recording failed")
 
     deliveries = {
         endpoint: (subscriptions_by_endpoint[endpoint], queued[-1])
@@ -898,13 +928,18 @@ async def check_user_vertretungsplan(
         return False
 
     subscriptions = await get_push_subscriptions(user_id)
-    if not subscriptions:
+    has_events = (
+        str(user.get("vertretungsplan_class_mode") or "own") == "own"
+        and mcp_events.TIMETABLE in user.get("mcp_events", ())
+    )
+    if not subscriptions and not has_events:
         return False
+    dsb_started_at = None
 
     dsb_result = None
     if get_dsb_plan is not None and dsb_due and _dsb_poll_slot(now) is not None:
         try:
-            dsb_result = await get_dsb_plan(user.get("school_id", ""))
+            dsb_started_at, dsb_result = await get_dsb_plan(user.get("school_id", ""))
         except Exception as error:
             logger.warning("DSBmobile notification poll failed for %s: %s", user_id, error)
     if dsb_result and not dsb_result.get("success"):
@@ -916,10 +951,12 @@ async def check_user_vertretungsplan(
 
     client = None
     plan_result = {}
+    native_started_at = None
     try:
         session_data = await get_client(user_id)
         client = getattr(session_data, "client", session_data)
         if native_checked_at is not None:
+            native_started_at = wall_time.time()
             plan_result = await run_in_threadpool(client.vertretungsplan_get_plan, False)
     except Exception as error:
         logger.warning("Vertretungsplan notification poll failed for %s: %s", user_id, error)
@@ -950,8 +987,16 @@ async def check_user_vertretungsplan(
     next_state = dict(previous_state)
     if native_checked_at is not None:
         next_state["checked_at"] = native_checked_at
-    native_available = native_checked_at is not None and bool(plan_result.get("success"))
-    if not (native_available or dsb_available):
+    native_available = (
+        native_checked_at is not None
+        and plan_result.get("success")
+        and plan_result.get("available", True)
+    )
+    retry_native = (
+        native_checked_at is not None and plan_result.get("success")
+        and not native_available and previous_state.get("pending_deliveries")
+    )
+    if not (native_available or retry_native or dsb_available):
         if native_checked_at is not None:
             await save_vertretungsplan_notification_state(user_id, next_state)
         return False
@@ -973,6 +1018,7 @@ async def check_user_vertretungsplan(
             return False
 
     scope = _vertretungsplan_scope(current_user, own_class)
+    emit_mcp_events = scope["mode"] == "own"
     native_changed = dsb_changed = False
     if native_available:
         snapshot, details = build_vertretungsplan_snapshot(plan_result, current_user, own_class)
@@ -984,7 +1030,16 @@ async def check_user_vertretungsplan(
         }
         native_state, native_changed = await _deliver_plan_updates(
             user_id, previous_state, scope, snapshot, summaries, subscriptions,
+            event_poll_started=native_started_at if emit_mcp_events else None,
             invalidate_cache=invalidate_cache,
+        )
+        next_state.pop("pending_deliveries", None)
+        next_state.update(native_state)
+
+    elif retry_native and previous_state.get("scope") == scope:
+        # Retry existing pushes without treating an unavailable plan as an empty one.
+        native_state, _ = await _deliver_plan_updates(
+            user_id, previous_state, scope, previous_state.get("entries", {}), {}, subscriptions,
         )
         next_state.pop("pending_deliveries", None)
         next_state.update(native_state)
@@ -1000,6 +1055,7 @@ async def check_user_vertretungsplan(
         next_state["dsb"], dsb_changed = await _deliver_plan_updates(
             user_id, previous_state.get("dsb") or {}, scope, snapshot, summaries,
             subscriptions, dsb=True,
+            event_poll_started=dsb_started_at if emit_mcp_events else None,
         )
 
     await save_vertretungsplan_notification_state(user_id, next_state)
@@ -1018,13 +1074,13 @@ async def run_message_notification_cycle(
     """Run one bounded polling cycle for all enabled users."""
     users = await get_enabled_notification_users()
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_USER_POLLS)
-    dsb_plans: Dict[str, asyncio.Future[Dict[str, Any] | None]] = {}
+    dsb_plans: Dict[str, asyncio.Task[DsbPlanObservation]] = {}
 
-    async def load_dsb_plan(school_id: str) -> Dict[str, Any] | None:
+    async def load_dsb_plan(school_id: str) -> DsbPlanObservation:
         if not get_dsb_plan or not school_id:
-            return None
+            return wall_time.time(), None
         if school_id not in dsb_plans:
-            dsb_plans[school_id] = asyncio.ensure_future(get_dsb_plan(school_id))
+            dsb_plans[school_id] = asyncio.create_task(get_dsb_plan(school_id))
         return await dsb_plans[school_id]
 
     async def check_with_limit(user: Dict[str, Any]) -> None:

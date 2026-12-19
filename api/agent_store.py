@@ -1,9 +1,11 @@
 """Persistent, independently revocable OAuth connections. No plaintext tokens at rest."""
 
+import asyncio
 import hashlib
 import json
 import time
 from contextlib import asynccontextmanager
+from weakref import WeakValueDictionary
 
 import aiosqlite
 
@@ -18,6 +20,14 @@ CREATE TABLE IF NOT EXISTS agent_rate_limits (id TEXT PRIMARY KEY, count INTEGER
 CREATE INDEX IF NOT EXISTS agent_grants_user ON agent_grants(user_id);
 CREATE INDEX IF NOT EXISTS agent_tokens_grant ON agent_tokens(grant_id);
 """
+
+
+_grant_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def grant_lock(grant_id):
+    """Serialize permission changes and event delivery for a grant in this API process."""
+    return _grant_locks.setdefault(grant_id, asyncio.Lock())
 
 
 def digest(value: str) -> str:

@@ -540,7 +540,7 @@ def test_vertretungsplan_poll_baselines_then_notifies_for_a_new_own_class_entry(
 
     async def send_push(_user_id, deliveries, **_kwargs):
         sent_payloads.extend(payload for _subscription, payload in deliveries.values())
-        return {endpoint: "delivered" for endpoint in deliveries}
+        return {endpoint: "retry" if len(sent_payloads) == 1 else "delivered" for endpoint in deliveries}
 
     monkeypatch.setattr(notifications, "get_vertretungsplan_notification_state", get_state)
     monkeypatch.setattr(notifications, "save_vertretungsplan_notification_state", save_state)
@@ -565,7 +565,7 @@ def test_vertretungsplan_poll_baselines_then_notifies_for_a_new_own_class_entry(
     }
 
     class FakeClient:
-        plans = [baseline, changed]
+        plans = [baseline, changed, {"success": True, "available": False, "days": []}]
 
         def vertretungsplan_get_plan(self, _include_raw):
             return self.plans.pop(0)
@@ -596,8 +596,12 @@ def test_vertretungsplan_poll_baselines_then_notifies_for_a_new_own_class_entry(
             user, get_client, now.replace(minute=15)
         )
 
+        entries = state["entries"]
+        assert not await notifications.check_user_vertretungsplan(user, get_client, now.replace(minute=30))
+        assert state["entries"] == entries and "pending_deliveries" not in state
+
     asyncio.run(scenario())
-    assert len(sent_payloads) == 1
+    assert len(sent_payloads) == 2 and sent_payloads[0] == sent_payloads[1]
     assert "10a" in sent_payloads[0]["body"]
     assert "10b" not in sent_payloads[0]["body"]
 
@@ -1587,3 +1591,66 @@ def test_message_poll_persists_delivery_state_when_stale_cleanup_fails(monkeypat
     asyncio.run(scenario())
     assert sent_endpoints == ["https://push.example/one", "https://push.example/two"]
     assert "pending_deliveries" not in state
+
+
+def test_shared_dsb_observation_keeps_its_original_fetch_time(monkeypatch):
+    fetched = []
+    observed = {}
+    first_observation = asyncio.Event()
+    clock = iter((100.0, 200.0))
+
+    async def users():
+        return [{"user_id": "user-a"}, {"user_id": "user-b"}]
+
+    async def session(_user_id):
+        return {"school_id": "school-a"}
+
+    async def check_messages(*args, **kwargs):
+        return False
+
+    async def check_plan(user, get_client, *, get_dsb_plan, **kwargs):
+        user_id = user["user_id"]
+        if user_id == "user-b":
+            await first_observation.wait()
+        observed[user_id] = await get_dsb_plan(user["school_id"])
+        first_observation.set()
+
+    async def load(school_id):
+        fetched.append(school_id)
+        return next(clock), {"success": True}
+
+    monkeypatch.setattr(notifications, "get_enabled_notification_users", users)
+    monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", session)
+    monkeypatch.setattr(notifications, "check_user_messages", check_messages)
+    monkeypatch.setattr(notifications, "check_user_vertretungsplan", check_plan)
+
+    async def scenario():
+        await asyncio.wait_for(
+            notifications.run_message_notification_cycle(None, get_dsb_plan=load),
+            timeout=2,
+        )
+
+    asyncio.run(scenario())
+    assert fetched == ["school-a"]
+    assert observed == {
+        "user-a": (100.0, {"success": True}),
+        "user-b": (100.0, {"success": True}),
+    }
+
+
+def test_dsb_observation_starts_inside_school_lock(monkeypatch):
+    from api import api as lanis_api
+
+    lock = asyncio.Lock()
+    monkeypatch.setattr(lanis_api, "_school_dsb_lock", lock)
+    monkeypatch.setattr(lanis_api, "_school_dsb_credentials", lambda _: ("test", "secret"))
+
+    def timestamp():
+        assert lock.locked()
+        return 123.0
+
+    monkeypatch.setattr(lanis_api, "time", SimpleNamespace(time=timestamp))
+    monkeypatch.setattr(lanis_api, "SchulportalHessenAPI", lambda: SimpleNamespace(
+        dsb_get_substitution_plan=lambda *_: {"success": False}, close=lambda: None,
+    ))
+    assert asyncio.run(lanis_api._refresh_school_dsb_plan("test")) == (123.0, {"success": False})

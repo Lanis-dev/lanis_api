@@ -1,5 +1,6 @@
 """Provider-neutral MCP tools: small schemas, progressive discovery, explicit recovery."""
 
+import json
 import logging
 import time
 from contextvars import ContextVar
@@ -12,14 +13,21 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
-from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import Icon, ToolAnnotations
+from mcp.server.transport_security import (
+    RequestBodyLimitMiddleware,
+    TransportSecurityMiddleware,
+    TransportSecuritySettings,
+)
+from mcp.shared.version import SUPPORTED_PROTOCOL_VERSIONS
+from mcp.types import Icon, JSONRPCRequest, ToolAnnotations
 from pydantic import Field, ValidationError
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 from api.observability import observe
 
 from . import agent_store as store
-from . import auth_db
+from . import auth_db, mcp_events
 from .agent_schedules import calendar_events
 from .agents import api_url, authenticate, ui_url
 
@@ -643,3 +651,100 @@ from .agent_tools import register_tools
 register_tools(tool, run)
 
 mcp_app = mcp.streamable_http_app()
+
+# Handle extension methods before the SDK validates requests against its core
+# method union, while keeping FastMCP's OAuth middleware on the same route.
+_mcp_endpoint = next(route.endpoint for route in mcp_app.routes if route.path == "/mcp")
+_core_endpoint = _mcp_endpoint.app
+_event_security = TransportSecurityMiddleware(mcp.settings.transport_security)
+
+
+def _accepts_json(item):
+    media, *params = item.lower().split(";")
+    if media.strip() != "application/json":
+        return False
+    for param in params:
+        key, _, value = param.partition("=")
+        if key.strip() == "q":
+            try:
+                return 0 < float(value) <= 1
+            except ValueError:
+                return False
+    return True
+
+
+async def _event_route(scope, receive, send):
+    """Handle the extension inside FastMCP's bearer middleware."""
+    if scope["method"] != "POST":
+        return await _core_endpoint(scope, receive, send)
+    request = Request(scope, receive)
+    raw = await request.body()  # The route is wrapped with the SDK's body size limit.
+
+    async def replay():
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    try:
+        message = json.loads(raw)
+    except (ValueError, RecursionError):
+        message = None
+    if (
+        not isinstance(message, dict)
+        or not isinstance(message.get("method"), str)
+        or message["method"] not in mcp_events.METHODS
+    ):
+        return await _core_endpoint(scope, replay, send)
+    denied = await _event_security.validate_request(request, is_post=True)
+    if denied is not None:
+        return await denied(scope, receive, send)
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+        return await Response(status_code=415)(scope, receive, send)
+    if not any(_accepts_json(item) for item in request.headers.get("accept", "").split(",")):
+        return await Response(status_code=406)(scope, receive, send)
+    version = request.headers.get("mcp-protocol-version")
+    if version is not None and version not in SUPPORTED_PROTOCOL_VERSIONS:
+        return await Response(status_code=400)(scope, receive, send)
+    try:
+        rpc = JSONRPCRequest.model_validate(message)
+    except ValidationError:
+        if "id" not in message and message.get("jsonrpc") == "2.0":
+            return await Response(status_code=202)(scope, receive, send)
+        return await JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request"},
+            },
+            status_code=400,
+        )(scope, receive, send)
+    envelope = {"jsonrpc": "2.0", "id": rpc.id}
+    try:
+        try:
+            grant = await identity()
+        except ValueError:
+            raise mcp_events.RPCError(-32001, "Connection revoked") from None
+        envelope["result"] = await mcp_events.dispatch(grant, rpc.method, rpc.params or {})
+    except mcp_events.RPCError as error:
+        envelope["error"] = error.error
+    return await JSONResponse(envelope)(scope, receive, send)
+
+
+_events_endpoint = RequestBodyLimitMiddleware(_event_route, mcp.settings.max_request_body_size)
+
+
+async def _mcp_with_events(scope, receive, send):
+    endpoint = _events_endpoint if mcp_events.enabled() else _core_endpoint
+    await endpoint(scope, receive, send)
+
+
+_mcp_endpoint.app = _mcp_with_events
+_core_capabilities = mcp._mcp_server.get_capabilities
+
+
+def _capabilities(*args, **kwargs):
+    capabilities = _core_capabilities(*args, **kwargs)
+    if mcp_events.enabled():
+        capabilities.events = {}
+    return capabilities
+
+
+mcp._mcp_server.get_capabilities = _capabilities

@@ -343,6 +343,8 @@ async def initialize() -> None:
         await db.execute("DELETE FROM analytics_diagnostics WHERE expires_at <= ?", (int(time.time()),))
         from .agent_store import SCHEMA
         await db.executescript(SCHEMA)
+        from .mcp_events import SCHEMA as MCP_EVENTS_SCHEMA
+        await db.executescript(MCP_EVENTS_SCHEMA)
         from .hosted_store import SCHEMA as HOSTED_SCHEMA
         await db.executescript(HOSTED_SCHEMA)
         await db.execute(
@@ -1476,6 +1478,7 @@ async def delete_refresh_token_by_session_id(session_id: str) -> None:
                     has_active_session = await cursor.fetchone()
                 if has_active_session is None:
                     final_user_id = user_id
+                    await db.execute("DELETE FROM mcp_event_subscriptions WHERE user_id=?", (user_id,))
                     await db.execute(
                         "DELETE FROM whatsapp_links WHERE user_id = ?", (user_id,)
                     )
@@ -2378,10 +2381,24 @@ async def get_enabled_notification_users() -> List[Dict[str, Any]]:
             (datetime.utcnow(),),
         ) as cursor:
             rows = await cursor.fetchall()
-    return [
-        {"user_id": row["user_id"], **_notification_preferences_from_row(row)}
-        for row in rows
-    ]
+        users = {
+            row["user_id"]: {"user_id": row["user_id"], **_notification_preferences_from_row(row)}
+            for row in rows
+        }
+        from . import mcp_events
+
+        if users and mcp_events.enabled():
+            # One lookup per cycle. The outbox transaction rechecks eligibility.
+            try:
+                async with db.execute(
+                    "SELECT user_id, name FROM mcp_event_subscriptions WHERE expires>?", (time.time(),)
+                ) as cursor:
+                    async for user_id, name in cursor:
+                        if user_id in users:
+                            users[user_id].setdefault("mcp_events", set()).add(name)
+            except aiosqlite.Error:
+                logger.error("MCP subscriber lookup failed, continuing push notifications")
+    return list(users.values())
 
 
 async def _canonicalize_push_endpoints(
