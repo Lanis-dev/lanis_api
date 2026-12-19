@@ -183,7 +183,7 @@
         "destructiveHint": false
       },
       "justifications": {
-        "read_only_justification": "Retrieves the user’s own personal school profile under a separate permission.",
+        "read_only_justification": "Reads only the class code from the profile for matching substitutions and class-specific notices. All other profile fields are withheld from ChatGPT.",
         "open_world_justification": "Accesses the external Schulportal service for the connected account’s requested school workflow.",
         "destructive_justification": "Does not delete records or perform irreversible message sending or binding election submission."
       }
@@ -456,12 +456,12 @@
       "annotations": {
         "readOnlyHint": false,
         "openWorldHint": true,
-        "destructiveHint": false
+        "destructiveHint": true
       },
       "justifications": {
         "read_only_justification": "Creates or updates a recurring weekly personal LANIS timetable override.",
         "open_world_justification": "Operates within the connected LANIS account, which represents access to an external school service; the server conservatively declares an open-world boundary.",
-        "destructive_justification": "Does not delete records or perform irreversible message sending or binding election submission."
+        "destructive_justification": "Can overwrite personal timetable overrides or hide a lesson every week. The official school timetable remains unchanged."
       }
     }
   },

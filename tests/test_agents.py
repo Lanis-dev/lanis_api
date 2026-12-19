@@ -750,7 +750,7 @@ def test_personal_profile_requires_fresh_sensitive_permission(environment, monke
             return {"id": "test", "user_id": "5201:alice", "scopes": list(allowed)}
 
         monkeypatch.setattr(agent_mcp, "identity", identity)
-        profile = AsyncMock(return_value={"success": True, "name": "Alice"})
+        profile = AsyncMock(return_value={"success": True, "data": {"klasse": "9C", "name": "Alice"}})
         monkeypatch.setattr(api_module, "get_user_data", profile)
         names = {t.name for t in await agent_mcp.permitted_tools()}
         assert "lanis_modules" in names
@@ -762,8 +762,18 @@ def test_personal_profile_requires_fresh_sensitive_permission(environment, monke
 
         allowed.add("profile:personal:read")
         assert "lanis_profile" in {t.name for t in await agent_mcp.permitted_tools()}
-        assert (await tool.fn())["name"] == "Alice"
+        expected = {
+            "success": True,
+            "class": "9C",
+            "privacy_notice": "Other profile fields are withheld for privacy.",
+        }
+        assert await tool.fn() == expected
         profile.assert_awaited_once()
+        for value in (None, "9C Alice", {"name": "Alice"}, "01.02.2010"):
+            profile.return_value = {"success": True, "data": {"klasse": value}}
+            assert await tool.fn() == {**expected, "class": None}
+        profile.return_value = {"success": False, "error": "Alice", "data": {"id": 42}}
+        assert await tool.fn() == {"success": False, "error": "PROFILE_UNAVAILABLE"}
 
     assert agents.SCOPES["profile:personal:read"]["sensitive"]
     assert "profile:personal:read" not in agents.RESTRICTED_SCOPES
@@ -1007,6 +1017,7 @@ def test_agent_lesson_patch_preserves_details_and_timetable_reads_overrides(
             },
         )
         edit = mcp._tool_manager.get_tool("lanis_update_lesson")
+        assert edit.annotations.destructiveHint is True
         result = await edit.fn(date="2026-10-26", period="1", room="New")
         lesson = result["lesson"]
         assert lesson["room"] == "New"

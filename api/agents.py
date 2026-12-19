@@ -98,8 +98,8 @@ SCOPES = {
         "group": "Module",
     },
     "profile:personal:read": {
-        "title": "Persönliches Profil lesen",
-        "description": "Persönliche Schulprofil-, Identitäts- und Klassendaten",
+        "title": "Klassenbezeichnung lesen",
+        "description": "Gibt nur die Klassenbezeichnung für Vertretungen und klassenbezogene Hinweise weiter.",
         "group": "Sensible Daten",
         "sensitive": True,
     },

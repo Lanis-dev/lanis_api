@@ -1,6 +1,7 @@
 """Real OAuth and MCP transport for reviewers without school sessions or effects."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -166,6 +167,14 @@ def test_demo_oauth_mcp_scopes_refresh_and_revocation(monkeypatch):
                 result = await rpc("tools/call", {"name": name, "arguments": arguments})
                 assert not result.get("isError"), (name, result)
                 assert result["structuredContent"].get("success"), (name, result)
+                if name == "lanis_profile":
+                    expected = {
+                        "success": True,
+                        "class": "9C",
+                        "privacy_notice": "Other profile fields are withheld for privacy.",
+                    }
+                    assert result["structuredContent"] == expected
+                    assert [json.loads(c["text"]) for c in result["content"]] == [expected]
                 if name == "lanis_submissions":
                     discovered_submissions = result["structuredContent"]["submissions"]
                     assert discovered_submissions
