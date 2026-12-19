@@ -580,17 +580,9 @@ async def token(request: Request):
         )
     raw = str(form.get("code" if kind == "code" else "refresh_token", ""))
     token_id = store.digest(raw)
-    async with store.database() as db:
-        match = await store.one(
-            db, "SELECT grant_id FROM agent_tokens WHERE id=? AND kind=? AND client_id=?",
-            (token_id, kind, client_id),
-        )
-    if not match:
-        return oauth_error(
-            "invalid_grant",
-            "Invalid token or client. Reconnect LANIS from your agent.",
-        )
-    async with store.grant_lock(match["grant_id"]), store.database(True) as db:
+    # SQLite serializes token consumption. Only replay revokes a grant and
+    # must drain its callbacks. A receiver may refresh before acknowledging.
+    async with store.database(True) as db:
         row = await store.one(
             db,
             "SELECT t.* FROM agent_tokens t JOIN agent_grants g ON g.id=t.grant_id WHERE t.id=? AND t.kind=? AND g.revoked=0",
@@ -601,53 +593,56 @@ async def token(request: Request):
                 "invalid_grant",
                 "Invalid token or client. Reconnect LANIS from your agent.",
             )
-        if row["used"]:
-            await db.execute(
-                "UPDATE agent_grants SET revoked=1 WHERE id=?", (row["grant_id"],)
-            )
-            return oauth_error(
-                "invalid_grant", "Token replay detected. Reconnect LANIS."
-            )
-        if row["expires"] <= time.time() or not await active_account(
-            db, row["user_id"]
+        if not row["used"]:
+            return await _exchange_unused_token(db, row, kind, form, client_id)
+
+    # Release the SQLite writer before waiting for a delivery to finish.
+    async with store.grant_lock(row["grant_id"]), store.database(True) as db:
+        await db.execute("UPDATE agent_grants SET revoked=1 WHERE id=?", (row["grant_id"],))
+    return oauth_error("invalid_grant", "Token replay detected. Reconnect LANIS.")
+
+
+async def _exchange_unused_token(db, row, kind, form, client_id):
+    if row["expires"] <= time.time() or not await active_account(
+        db, row["user_id"]
+    ):
+        return oauth_error(
+            "invalid_grant",
+            "Authorization expired. Sign in to LANIS and reconnect.",
+        )
+    data = json.loads(row["data"])
+    if form.get("resource") and form["resource"] != api_url() + "/mcp":
+        return oauth_error("invalid_target", "Use the LANIS MCP resource.")
+    if kind == "code":
+        verifier = str(form.get("code_verifier", ""))
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
+        if (
+            not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier)
+            or not secrets.compare_digest(challenge, data["challenge"])
+            or form.get("redirect_uri") != data["redirect_uri"]
         ):
             return oauth_error(
                 "invalid_grant",
-                "Authorization expired. Sign in to LANIS and reconnect.",
+                "The verifier or redirect URI does not match this authorization.",
             )
-        data = json.loads(row["data"])
-        if form.get("resource") and form["resource"] != api_url() + "/mcp":
-            return oauth_error("invalid_target", "Use the LANIS MCP resource.")
-        if kind == "code":
-            verifier = str(form.get("code_verifier", ""))
-            challenge = (
-                base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
-                .decode()
-                .rstrip("=")
-            )
-            if (
-                not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier)
-                or not secrets.compare_digest(challenge, data["challenge"])
-                or form.get("redirect_uri") != data["redirect_uri"]
-            ):
-                return oauth_error(
-                    "invalid_grant",
-                    "The verifier or redirect URI does not match this authorization.",
-                )
-        # Only proof of a valid code/refresh token may charge this shared
-        # client bucket. Invalid callers are limited by their source IP above.
-        if not await store.rate_limit(
-            "token-client:" + store.digest(client_id), 120, 60, db=db
-        ):
-            return oauth_error(
-                "slow_down",
-                "Too many token requests for this client. Retry in one minute.",
-                429,
-            )
-        # The user's current grant is authoritative. Ignore a client-resubmitted
-        # scope ceiling and report the actual issued scope without elevating it.
-        await db.execute("UPDATE agent_tokens SET used=1 WHERE id=?", (row["id"],))
-        return await issue_tokens(db, row)
+    # Only proof of a valid code/refresh token may charge this shared
+    # client bucket. Invalid callers are limited by their source IP above.
+    if not await store.rate_limit(
+        "token-client:" + store.digest(client_id), 120, 60, db=db
+    ):
+        return oauth_error(
+            "slow_down",
+            "Too many token requests for this client. Retry in one minute.",
+            429,
+        )
+    # The user's current grant is authoritative. Ignore a client-resubmitted
+    # scope ceiling and report the actual issued scope without elevating it.
+    await db.execute("UPDATE agent_tokens SET used=1 WHERE id=?", (row["id"],))
+    return await issue_tokens(db, row)
 
 
 @router.post("/oauth/revoke")

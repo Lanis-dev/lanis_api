@@ -132,6 +132,10 @@ def build_message_snapshot(
     return snapshot, details
 
 
+def _observe_fetch(fetch, *args):
+    return wall_time.time(), fetch(*args)
+
+
 def _normalized_class(value: Any) -> str:
     return re.sub(r"\s+", "", _plain_text(value)).casefold()
 
@@ -140,6 +144,7 @@ def _class_values(value: Any) -> List[str]:
     text = _plain_text(value)
     if not text:
         return []
+    text = re.sub(r"\b(\d{1,2})\s+([A-Za-z])\b", r"\1\2", text)
     return [part.strip() for part in re.split(r"[,;/|\s]+", text) if part.strip()]
 
 
@@ -684,8 +689,7 @@ async def check_user_messages(
     try:
         session_data = await get_client(user_id)
         client = getattr(session_data, "client", session_data)
-        started_at = wall_time.time()
-        result = await run_in_threadpool(client.nachrichten_get_headers, "All", 0)
+        started_at, result = await run_in_threadpool(_observe_fetch, client.nachrichten_get_headers, "All", 0)
         result = await overlay_headers(user_id, result)
     except Exception as error:
         logger.warning("Message notification poll failed for %s: %s", user_id, error)
@@ -956,8 +960,7 @@ async def check_user_vertretungsplan(
         session_data = await get_client(user_id)
         client = getattr(session_data, "client", session_data)
         if native_checked_at is not None:
-            native_started_at = wall_time.time()
-            plan_result = await run_in_threadpool(client.vertretungsplan_get_plan, False)
+            native_started_at, plan_result = await run_in_threadpool(_observe_fetch, client.vertretungsplan_get_plan, False)
     except Exception as error:
         logger.warning("Vertretungsplan notification poll failed for %s: %s", user_id, error)
     if plan_result and not plan_result.get("success"):

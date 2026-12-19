@@ -2817,9 +2817,16 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                 await db.execute("UPDATE notification_preferences SET messages_enabled=1, vertretungsplan_class_mode='own'")
             await poll(0)
             assert not await mcp_events.deliver_batch(limit=1)
-            portal.periods["8A"] += 1
+            await auth_db.save_notification_preferences(user_id, {"enabled": False})
+            await auth_db.save_notification_preferences(user_id, {"enabled": True, "vertretungsplan_enabled": True})
+            portal.revision += 1
+            portal.periods["7B"] += 1
             await poll(1)
             assert not await mcp_events.deliver_batch(limit=1)
+            portal.periods["8A"] += 1
+            await poll(2)
+            assert not await mcp_events.deliver_batch(limit=1)
+            day += timedelta(minutes=15)
 
             async with store.database(True) as db:
                 await db.execute("""
@@ -2986,7 +2993,8 @@ def test_mcp_event_delivery_ordering_with_grant_revocation(environment, monkeypa
     async def scenario():
         async with client() as c:
             cid, code, _ = await request_grant(c, "messages:read")
-            token = (await exchange(c, cid, code)).json()["access_token"]
+            tokens = (await exchange(c, cid, code)).json()
+            token = tokens["access_token"]
             grant = await agents.authenticate(token)
             other_cid, other_code, _ = await request_grant(c, "messages:read", owner_headers=BOB)
             other_token = (await exchange(c, other_cid, other_code)).json()["access_token"]
@@ -3012,6 +3020,11 @@ def test_mcp_event_delivery_ordering_with_grant_revocation(environment, monkeypa
             delivery = asyncio.create_task(mcp_events.deliver_batch())
             await asyncio.wait_for(entered_callback.wait(), 2)
             await asyncio.wait_for(other_callback.wait(), 2)
+            refreshed = await asyncio.wait_for(c.post("/oauth/token", data={
+                "grant_type": "refresh_token", "client_id": cid, "refresh_token": tokens["refresh_token"],
+            }), 2)
+            assert refreshed.status_code == 200
+
             async def revoke_grant():
                 revocation_context.set(True)
                 return await c.post("/oauth/revoke", data={"token": token, "client_id": cid})
@@ -3040,7 +3053,8 @@ def test_idle_mcp_delivery_does_not_request_a_writer(environment):
     asyncio.run(scenario())
 
 
-def test_mcp_last_logout_cancels_pending_delivery(environment):
+@pytest.mark.parametrize("expire", [False, True])
+def test_mcp_last_logout_cancels_pending_delivery(environment, expire):
     from api import mcp_events
 
     async def scenario():
@@ -3062,9 +3076,70 @@ def test_mcp_last_logout_cancels_pending_delivery(environment):
         async with store.database() as db:
             assert await store.one(db, "SELECT 1 FROM mcp_event_outbox WHERE event_id='pending'")
             assert not await store.one(db, "SELECT 1 FROM mcp_event_outbox WHERE event_id='exhausted'")
+        if expire:
+            async with store.database(True) as db:
+                await db.execute("UPDATE refresh_tokens SET expires_at='2000-01-01' WHERE user_id=?", (user,))
+            await auth_db._revoke_expired_sessions()
         await auth_db.delete_refresh_token_by_session_id(original["session_id"])
         async with store.database() as db:
             assert not await store.one(db, "SELECT 1 FROM mcp_event_subscriptions")
             assert not await store.one(db, "SELECT 1 FROM mcp_event_outbox")
+
+    asyncio.run(scenario())
+
+
+def test_mcp_delivery_refills_before_slow_receiver_finishes(monkeypatch):
+    from api import mcp_events
+
+    async def scenario():
+        released = asyncio.Event()
+        waiting = ["slow", "fast", "next"]
+
+        async def claim(limit, busy):
+            if waiting == ["next"]:
+                assert set(busy) == {"slow"}
+            return [{"grant_id": waiting.pop(0)} for _ in range(min(limit, len(waiting)))]
+
+        async def deliver(job):
+            if job["grant_id"] == "slow":
+                await asyncio.wait_for(released.wait(), 2)
+            if job["grant_id"] == "next":
+                released.set()
+
+        monkeypatch.setattr(mcp_events, "claim_deliveries", claim)
+        monkeypatch.setattr(mcp_events, "deliver_claim", deliver)
+        assert await mcp_events.deliver_batch(limit=2, budget=3)
+        assert released.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_mcp_backlog_reconsiders_still_visible_changes(environment, monkeypatch):
+    from api import mcp_events
+
+    monkeypatch.setattr(mcp_events, "MAX_PENDING", 1)
+
+    async def scenario():
+        user = HEAD["X-Session-Token"]
+        await auth_db.save_notification_preferences(user, {"enabled": True})
+        async with client() as c:
+            cid, code, _ = await request_grant(c, "messages:read")
+            grant = await agents.authenticate((await exchange(c, cid, code)).json()["access_token"])
+        async with store.database(True) as db:
+            await db.execute(
+                "INSERT INTO mcp_event_subscriptions VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("sub", user, grant["id"], mcp_events.MESSAGE, None, "url", "callback", 0, time.time()+60, 0),
+            )
+        await mcp_events.record_poll(user, mcp_events.MESSAGE, "messages", {}, started_at=1)
+        for step, expected in enumerate(["first", "second", None], 2):
+            await mcp_events.record_poll(
+                user, mcp_events.MESSAGE, "messages", {"first": "a", "second": "b"}, started_at=step,
+            )
+            async with store.database(True) as db:
+                rows = await db.execute_fetchall("SELECT payload FROM mcp_event_outbox")
+                assert len(rows) == int(expected is not None)
+                if expected:
+                    assert expected in rows[0]["payload"]
+                await db.execute("DELETE FROM mcp_event_outbox")
 
     asyncio.run(scenario())

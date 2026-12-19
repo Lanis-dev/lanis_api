@@ -448,7 +448,7 @@ def test_vertretungsplan_splits_whitespace_delimited_classes():
             {
                 "date": "28.08.2026",
                 "substitutions": [
-                    {"stunde": "1", "klasse": "10a 10b", "fach": "Mathe"}
+                    {"stunde": "1", "klasse": "10 a 10b", "fach": "Mathe"}
                 ],
             }
         ],
@@ -1532,7 +1532,7 @@ def test_message_poll_persists_delivery_state_when_stale_cleanup_fails(monkeypat
         return subscriptions
 
     async def run_in_threadpool(func, *args):
-        if args and args[0] == "All":
+        if func is notifications._observe_fetch:
             return func(*args)
         subscription, _payload = args
         sent_endpoints.append(subscription["endpoint"])

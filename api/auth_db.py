@@ -344,7 +344,6 @@ async def initialize() -> None:
         from .agent_store import SCHEMA
         await db.executescript(SCHEMA)
         from .mcp_events import SCHEMA as MCP_EVENTS_SCHEMA
-        await db.executescript(MCP_EVENTS_SCHEMA)
         from .hosted_store import SCHEMA as HOSTED_SCHEMA
         await db.executescript(HOSTED_SCHEMA)
         await db.execute(
@@ -492,6 +491,7 @@ async def initialize() -> None:
                 await db.execute(
                     f"ALTER TABLE notification_preferences ADD COLUMN {column} {definition}"
                 )
+        await db.executescript(MCP_EVENTS_SCHEMA)
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS custom_lessons (

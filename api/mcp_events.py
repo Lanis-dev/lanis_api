@@ -22,6 +22,7 @@ TTL_MS = 24 * 60 * 60 * 1000
 ROTATION_SECONDS = 300
 VERIFICATION_SECONDS = 600
 MAX_ATTEMPTS = 5
+MAX_PENDING = 256
 _callback_gates = WeakValueDictionary()
 
 
@@ -96,6 +97,20 @@ CREATE TRIGGER IF NOT EXISTS mcp_event_subscription_cleanup_checkpoint AFTER DEL
 BEGIN
     DELETE FROM mcp_event_checkpoints WHERE subscription_id=OLD.id;
     DELETE FROM mcp_event_outbox WHERE subscription_id=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS mcp_event_last_session AFTER DELETE ON refresh_tokens
+WHEN NOT EXISTS (SELECT 1 FROM refresh_tokens WHERE user_id=OLD.user_id AND expires_at>CURRENT_TIMESTAMP)
+BEGIN
+    DELETE FROM mcp_event_subscriptions WHERE user_id=OLD.user_id;
+END;
+CREATE TRIGGER IF NOT EXISTS mcp_event_pause AFTER UPDATE ON notification_preferences
+BEGIN
+    DELETE FROM mcp_event_checkpoints WHERE subscription_id IN (
+        SELECT id FROM mcp_event_subscriptions WHERE user_id=NEW.user_id AND
+        (NOT NEW.enabled OR (name='message.received' AND NOT NEW.messages_enabled)
+         OR (name='timetable.substitution_added' AND
+             (NOT NEW.vertretungsplan_enabled OR NEW.vertretungsplan_class_mode!='own')))
+    );
 END;
 CREATE TRIGGER IF NOT EXISTS mcp_event_grant_delete AFTER DELETE ON agent_grants
 BEGIN
@@ -336,7 +351,8 @@ async def record_poll(
     revisions = {key: value for key, value in revisions.items() if identifier(key)}
     async with store.database(True) as db:
         async with db.execute(
-            """SELECT s.id, s.created, s.filter_id, g.data, c.scope, c.revisions
+            """SELECT s.id, s.created, s.filter_id, g.data, c.scope, c.revisions,
+                      (SELECT count(*) FROM mcp_event_outbox WHERE subscription_id=s.id) AS pending
                FROM mcp_event_subscriptions s
                JOIN notification_preferences p ON p.user_id=s.user_id
                JOIN agent_grants g ON g.id=s.grant_id AND g.user_id=s.user_id AND NOT g.revoked
@@ -359,10 +375,15 @@ async def record_poll(
             if sub["scope"] == scope:
                 previous = json.loads(sub["revisions"])
                 events = []
+                checkpoint = current.copy()
                 for resource_id, revision in current.items():
                     if previous.get(resource_id) == revision or (
                         eligible is not None and resource_id not in eligible
                     ):
+                        continue
+                    if sub["pending"] + len(events) >= MAX_PENDING:
+                        # Reconsider still-visible changes on a later successful poll.
+                        checkpoint.pop(resource_id)
                         continue
                     event_id = "evt_" + store.digest(
                         canonical(
@@ -377,6 +398,7 @@ async def record_poll(
                         "cursor": None,
                     }
                     events.append((sub["id"], event_id, canonical(payload), now))
+                current = checkpoint
                 await db.executemany(
                     """INSERT OR IGNORE INTO mcp_event_outbox
                        (subscription_id,event_id,payload,due) VALUES (?,?,?,?)""",
@@ -399,7 +421,7 @@ async def remove_unpermitted_subscriptions(db, grant_id, scopes):
     )
 
 
-async def claim_deliveries(limit):
+async def claim_deliveries(limit, busy=()):
     """Claim the oldest due events, with at most one per grant in a batch."""
     now = time.time()
     # Avoid taking SQLite's writer lock on idle ticks. Recheck under the lock below.
@@ -424,11 +446,11 @@ async def claim_deliveries(limit):
                        ROW_NUMBER() OVER (PARTITION BY s.grant_id ORDER BY o.due, o.event_id) AS position
                 FROM mcp_event_outbox o
                 JOIN mcp_event_subscriptions s ON s.id=o.subscription_id
-                WHERE o.due<=?
+                WHERE o.due<=? AND s.grant_id NOT IN (SELECT value FROM json_each(?))
             )
             WHERE position=1 ORDER BY due, event_id LIMIT ?
             """,
-            (now, limit),
+            (now, canonical(list(busy)), limit),
         ) as cursor:
             jobs = await cursor.fetchall()
         await db.executemany(
@@ -439,15 +461,33 @@ async def claim_deliveries(limit):
     return jobs
 
 
-async def deliver_batch(limit=4):
-    jobs = await claim_deliveries(limit)
-    results = await asyncio.gather(
-        *(deliver_claim(job) for job in jobs), return_exceptions=True
-    )
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
-    return bool(jobs)
+async def deliver_batch(limit=4, *, budget=None):
+    """Refill free slots without waiting for the slowest callback."""
+    remaining = limit if budget is None else budget
+    active = {}
+    sent = False
+    try:
+        while remaining or active:
+            if remaining and len(active) < limit:
+                jobs = await claim_deliveries(min(limit - len(active), remaining), active.values())
+                for job in jobs:
+                    active[asyncio.create_task(deliver_claim(job))] = job["grant_id"]
+                remaining -= len(jobs)
+            if not active:
+                break
+            done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                del active[task]
+                try:
+                    task.result()
+                except Exception:  # noqa: BLE001 - unrelated deliveries must continue
+                    logger.error("MCP event delivery failed")
+                sent = True
+        return sent
+    finally:
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
 
 
 async def deliver_claim(job):
@@ -519,9 +559,7 @@ async def deliver_claim(job):
 async def delivery_worker():
     while True:
         try:
-            for _ in range(8):
-                if not await deliver_batch():
-                    break
+            await deliver_batch(budget=32)
         except Exception:  # noqa: BLE001 - keep the worker alive without logging callback data
             logger.error("MCP event delivery cycle failed")
         await asyncio.sleep(5)

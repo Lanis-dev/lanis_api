@@ -321,9 +321,18 @@ delivery may be retried after the callback accepted it. Retries are bounded
 and there is no replay. Repeated worker interruptions can exhaust the retry
 budget before the receiver gets the event. Run one API process, including
 during rollouts and rollbacks, so grant revocation and active deliveries
-share the same lock. A callback in flight can briefly delay token exchanges
-and permission changes for its grant.
-Disabling a notification category stops new events from that category. To
+share the same lock. A callback can briefly delay revocation or permission
+changes for its grant. Each subscription retains up to 256 pending events.
+When full, later polls reconsider changes still visible once space opens.
+Transient changes during that interval may be missed.
+
+Before rolling back to a build without MCP logout cleanup, stop all API
+processes and delete the rows in `mcp_event_subscriptions` from the auth
+database. Its cleanup trigger removes checkpoints and queued deliveries.
+Verify all three tables are empty before restarting. If already rolled back,
+perform this cleanup before re-enabling Events. Users must subscribe again.
+
+Disabling a notification category stops new events and resets its baseline. To
 cancel queued deliveries, unsubscribe, remove the event's OAuth permission,
 or revoke the grant. Turning off MCP Events pauses delivery. Unexpired jobs
 can resume when it is re-enabled.
