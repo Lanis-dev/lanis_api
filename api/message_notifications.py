@@ -63,9 +63,8 @@ NOTIFICATION_POLL_INTERVAL_MINUTES = 15
 
 DSB_POLL_START = time(7)
 DSB_POLL_END = time(16)
-DsbPlanLoader = Callable[[str], Awaitable[Dict[str, Any] | None]]
 DsbPlanObservation = Tuple[float, Dict[str, Any] | None]
-DsbPlanObservationLoader = Callable[[str], Awaitable[DsbPlanObservation]]
+DsbPlanLoader = Callable[[str], Awaitable[DsbPlanObservation]]
 PERMANENT_PUSH_STATUS_CODES = frozenset({404, 410})
 MESSAGE_PUSH_TTL_SECONDS = 24 * 60 * 60
 PLAN_PUSH_TTL_SECONDS = 60 * 60
@@ -907,7 +906,7 @@ async def check_user_vertretungsplan(
     invalidate_cache: Callable[[str, str], Awaitable[None]] | None = None,
     get_preferences: Callable[[str], Awaitable[Dict[str, Any]]] | None = None,
     *,
-    get_dsb_plan: DsbPlanObservationLoader | None = None,
+    get_dsb_plan: DsbPlanLoader | None = None,
 ) -> bool:
     """Check the native and school-wide DSBmobile plans for matching updates."""
     user_id = str(user["user_id"])
@@ -993,7 +992,11 @@ async def check_user_vertretungsplan(
         and plan_result.get("success")
         and plan_result.get("available", True)
     )
-    if not (native_available or dsb_available):
+    retry_native = (
+        native_checked_at is not None and plan_result.get("success")
+        and not native_available and previous_state.get("pending_deliveries")
+    )
+    if not (native_available or retry_native or dsb_available):
         if native_checked_at is not None:
             await save_vertretungsplan_notification_state(user_id, next_state)
         return False
@@ -1033,6 +1036,14 @@ async def check_user_vertretungsplan(
         next_state.pop("pending_deliveries", None)
         next_state.update(native_state)
 
+    elif retry_native and previous_state.get("scope") == scope:
+        # Retry existing pushes without treating an unavailable plan as an empty one.
+        native_state, _ = await _deliver_plan_updates(
+            user_id, previous_state, scope, previous_state.get("entries", {}), {}, subscriptions,
+        )
+        next_state.pop("pending_deliveries", None)
+        next_state.update(native_state)
+
     if dsb_available:
         target_class = None if scope["mode"] == "all" else ",".join(scope["classes"])
         items = dsb_plan_items(dsb_result, target_class)
@@ -1065,15 +1076,11 @@ async def run_message_notification_cycle(
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_USER_POLLS)
     dsb_plans: Dict[str, asyncio.Task[DsbPlanObservation]] = {}
 
-    async def fetch_dsb_plan(loader: DsbPlanLoader, school_id: str) -> DsbPlanObservation:
-        started_at = wall_time.time()
-        return started_at, await loader(school_id)
-
     async def load_dsb_plan(school_id: str) -> DsbPlanObservation:
         if not get_dsb_plan or not school_id:
             return wall_time.time(), None
         if school_id not in dsb_plans:
-            dsb_plans[school_id] = asyncio.create_task(fetch_dsb_plan(get_dsb_plan, school_id))
+            dsb_plans[school_id] = asyncio.create_task(get_dsb_plan(school_id))
         return await dsb_plans[school_id]
 
     async def check_with_limit(user: Dict[str, Any]) -> None:

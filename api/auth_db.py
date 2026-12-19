@@ -1478,6 +1478,7 @@ async def delete_refresh_token_by_session_id(session_id: str) -> None:
                     has_active_session = await cursor.fetchone()
                 if has_active_session is None:
                     final_user_id = user_id
+                    await db.execute("DELETE FROM mcp_event_subscriptions WHERE user_id=?", (user_id,))
                     await db.execute(
                         "DELETE FROM whatsapp_links WHERE user_id = ?", (user_id,)
                     )

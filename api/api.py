@@ -25,6 +25,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Deque, Dict, List, Literal, Optional
@@ -1285,10 +1286,7 @@ async def serialize_account_requests(request: Request, call_next):
     except Exception:
         # Let the normal auth dependency return the appropriate error response.
         return await call_next(request)
-    lifecycle_lock = await account_lifecycle_lock(user_id)
-    # Logout must drain active callbacks before revoking the last session.
-    if request.url.path != "/logout" or not mcp_events.enabled():
-        lifecycle_lock = lifecycle_lock.shared()
+    lifecycle_lock = (await account_lifecycle_lock(user_id)).shared()
     await lifecycle_lock.acquire()
     try:
         stored = await get_refresh_token_by_session_id(payload.get('jti') or '')
@@ -1822,7 +1820,8 @@ async def refresh_endpoint(payload: TokenRefreshRequest) -> TokenRefreshResponse
 async def logout_endpoint(
     auth: AuthSession = Depends(local_auth_dependency),
 ) -> Dict[str, str]:
-    await delete_refresh_token_by_session_id(auth.session_id)
+    async with mcp_events.callback_gate(auth.user_id):
+        await delete_refresh_token_by_session_id(auth.session_id)
     return {"status": "logged_out"}
 
 
@@ -2395,11 +2394,11 @@ def _school_dsb_credentials(school_id: str) -> tuple[str, str] | None:
 
 async def _get_cached_school_dsb_plan(
     school_id: str, refresh: bool = False,
-) -> Dict[str, Any] | None:
+) -> tuple[float, Dict[str, Any] | None]:
     """Share the configured school's DSB plan between requests and push polls."""
     credentials = _school_dsb_credentials(school_id)
     if credentials is None:
-        return None
+        return time.time(), None
     owner = f"dsb-school:{school_id}"
     # Configuration changes must not reuse another DSB account's cached plan.
     params = hashlib.sha256(json.dumps(credentials).encode()).hexdigest()
@@ -2410,24 +2409,24 @@ async def _get_cached_school_dsb_plan(
             else await sessions.get_cached(owner, "/dsb/school-plan", params)
         )
         if cached is not None:
-            return cached
+            return time.time(), cached
         # DSB credentials are school-wide and unrelated to the authenticated
         # Schulportal account. A fresh client prevents a prior per-user
         # /dsb/login from contaminating this shared response cache.
         def fetch_school_plan():
             dsb_client = SchulportalHessenAPI()
             try:
-                return dsb_client.dsb_get_substitution_plan(*credentials)
+                return time.time(), dsb_client.dsb_get_substitution_plan(*credentials)
             finally:
                 dsb_client.close()
 
-        result = await run_in_threadpool(fetch_school_plan)
+        started_at, result = await run_in_threadpool(fetch_school_plan)
         if result.get("success"):
             await sessions.set_cache(owner, "/dsb/school-plan", result, params)
-        return result
+        return started_at, result
 
 
-async def _refresh_school_dsb_plan(school_id: str) -> Dict[str, Any] | None:
+async def _refresh_school_dsb_plan(school_id: str) -> tuple[float, Dict[str, Any] | None]:
     return await _get_cached_school_dsb_plan(school_id, refresh=True)
 
 
@@ -2437,7 +2436,7 @@ async def get_school_dsb_plan(
     auth: AuthSession = Depends(client_dependency),
 ) -> Dict[str, object]:
     """Return the configured school's shared, cached DSB plan without credentials."""
-    result = await _get_cached_school_dsb_plan(auth.school_id, refresh=refresh)
+    _, result = await _get_cached_school_dsb_plan(auth.school_id, refresh=refresh)
     if result is not None:
         return result
     return {

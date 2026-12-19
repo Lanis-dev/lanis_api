@@ -2852,7 +2852,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                     db, "SELECT due, payload FROM mcp_event_outbox WHERE event_id=?",
                     (native_change["eventId"],),
                 )
-            assert failed == {"due": None, "payload": None}
+            assert failed is None
             assert await mcp_events.deliver_batch(limit=1)
             assert callbacks[-1][0]["name"] == mcp_events.TIMETABLE
             assert set(callbacks[-1][0]["data"]) == {"change_id"}
@@ -2925,6 +2925,17 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             async with store.database() as db:
                 assert await store.one(db, "SELECT id FROM mcp_event_subscriptions") is None
                 assert await store.one(db, "SELECT event_id FROM mcp_event_outbox") is None
+
+            async def logout_during_verification(*args, **kwargs):
+                reply = await receiver(*args, **kwargs)
+                session = await auth_db.get_refresh_token_by_user_id(user_id)
+                await auth_db.delete_refresh_token_by_session_id(session["session_id"])
+                return reply
+
+            monkeypatch.setattr(event_webhooks, "post", logout_during_verification)
+            assert (await rpc("events/subscribe", message)).json()["error"]["code"] == -32001
+            async with store.database() as db:
+                assert not await store.one(db, "SELECT 1 FROM mcp_event_subscriptions")
 
     asyncio.run(scenario())
 
@@ -3025,5 +3036,35 @@ def test_idle_mcp_delivery_does_not_request_a_writer(environment):
     async def scenario():
         async with store.database(True):
             assert not await asyncio.wait_for(mcp_events.deliver_batch(), 2)
+
+    asyncio.run(scenario())
+
+
+def test_mcp_last_logout_cancels_pending_delivery(environment):
+    from api import mcp_events
+
+    async def scenario():
+        user = HEAD["X-Session-Token"]
+        original = await auth_db.get_refresh_token_by_user_id(user)
+        second = await auth_db.store_refresh_token(user, "5201", "alice", "fake-test-only")
+        session = await auth_db.get_refresh_token(second)
+        async with store.database(True) as db:
+            await db.execute(
+                "INSERT INTO mcp_event_subscriptions VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("sub", user, "grant", mcp_events.MESSAGE, None, "url", "callback", 0, time.time()+60, 0),
+            )
+            await db.executemany(
+                "INSERT INTO mcp_event_outbox VALUES ('sub', ?, '{}', ?, ?)",
+                [("pending", 1, time.time()+60), ("exhausted", mcp_events.MAX_ATTEMPTS, 0)],
+            )
+        await auth_db.delete_refresh_token_by_session_id(session["session_id"])
+        assert not await mcp_events.deliver_batch()
+        async with store.database() as db:
+            assert await store.one(db, "SELECT 1 FROM mcp_event_outbox WHERE event_id='pending'")
+            assert not await store.one(db, "SELECT 1 FROM mcp_event_outbox WHERE event_id='exhausted'")
+        await auth_db.delete_refresh_token_by_session_id(original["session_id"])
+        async with store.database() as db:
+            assert not await store.one(db, "SELECT 1 FROM mcp_event_subscriptions")
+            assert not await store.one(db, "SELECT 1 FROM mcp_event_outbox")
 
     asyncio.run(scenario())

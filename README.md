@@ -312,6 +312,8 @@ baselines silently on its first successful poll for each feed.
 
 LANIS stores subscriptions and pending deliveries in its auth database and
 encrypts callback URLs and signing keys with the existing credential key.
+Logging out of the last active LANIS session cancels subscriptions and queued
+deliveries. Logging out of one of several active sessions preserves them.
 Subscriptions expire within 24 hours unless refreshed. Webhooks use public
 HTTPS on port 443 and Standard Webhooks signatures. Events use
 `cursor: null`. Receivers should deduplicate on `eventId`, since an interrupted

@@ -8,11 +8,12 @@ import os
 import secrets
 import time
 from datetime import datetime, timezone
+from weakref import WeakValueDictionary
 
 from . import agent_store as store
 from . import auth_db
 from . import event_webhooks as webhooks
-from .account_data import account_lifecycle_lock
+from .account_data import AccountLifecycleLock, account_lifecycle_lock
 from .demo.agents import is_demo_user
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,12 @@ TTL_MS = 24 * 60 * 60 * 1000
 ROTATION_SECONDS = 300
 VERIFICATION_SECONDS = 600
 MAX_ATTEMPTS = 5
+_callback_gates = WeakValueDictionary()
+
+
+def callback_gate(user_id):
+    """Only callbacks must drain for logout. Account deletion still drains all work."""
+    return _callback_gates.setdefault(user_id, AccountLifecycleLock())
 
 
 def definition(name, description, id_field, *, filterable=False):
@@ -244,6 +251,11 @@ async def change_subscription(grant, method, params):
     async with lock.shared(), store.database(True) as db:
         now = time.time()
         expires = now + ttl / 1000
+        if not await store.one(
+            db, "SELECT 1 FROM refresh_tokens WHERE user_id=? AND expires_at>? LIMIT 1",
+            (user_id, datetime.now(timezone.utc).replace(tzinfo=None)),
+        ):
+            raise RPCError(-32001, "Connection revoked")
         if not await grant_allows(db, user_id, grant_id, name):
             raise RPCError(-32001, "Event permission required")
         await prune(db, now)
@@ -402,7 +414,7 @@ async def claim_deliveries(limit):
     async with store.database(True) as db:
         await prune(db, now)
         await db.execute(
-            "UPDATE mcp_event_outbox SET payload=NULL, due=NULL WHERE attempts>=? AND due<=?",
+            "DELETE FROM mcp_event_outbox WHERE attempts>=? AND due<=?",
             (MAX_ATTEMPTS, now),
         )
         async with db.execute(
@@ -442,7 +454,8 @@ async def deliver_claim(job):
     key = job["subscription_id"], job["event_id"]
     attempt = job["attempts"] + 1
     lock = await account_lifecycle_lock(job["user_id"])
-    async with lock.shared(), store.grant_lock(job["grant_id"]):
+    gate = callback_gate(job["user_id"])
+    async with lock.shared(), store.grant_lock(job["grant_id"]), gate.shared():
         if not await auth_db.get_refresh_token_by_user_id(job["user_id"]):
             async with store.database(True) as db:
                 await db.execute(
@@ -490,16 +503,17 @@ async def deliver_claim(job):
                                      AND event_id=? AND attempts=?)""",
                     (key[0], sub["callback"], sub["expires"], key[1], attempt),
                 )
-            due = (
-                time.time() + 15 * 2 ** (attempt - 1)
-                if retry and attempt < MAX_ATTEMPTS
-                else None
-            )
-            await db.execute(
-                """UPDATE mcp_event_outbox SET due=?, payload=CASE WHEN ? IS NULL THEN NULL ELSE payload END
-                   WHERE subscription_id=? AND event_id=? AND attempts=?""",
-                (due, due, *key, attempt),
-            )
+            if retry and attempt < MAX_ATTEMPTS:
+                await db.execute(
+                    """UPDATE mcp_event_outbox SET due=?
+                       WHERE subscription_id=? AND event_id=? AND attempts=?""",
+                    (time.time() + 15 * 2 ** (attempt - 1), *key, attempt),
+                )
+            else:
+                await db.execute(
+                    "DELETE FROM mcp_event_outbox WHERE subscription_id=? AND event_id=? AND attempts=?",
+                    (*key, attempt),
+                )
 
 
 async def delivery_worker():
