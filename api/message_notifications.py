@@ -1115,6 +1115,21 @@ async def check_user_vertretungsplan(
     return native_changed or dsb_changed
 
 
+class _PollState:
+    """Share capacity and outstanding MCP-only work across scheduler ticks."""
+
+    def __init__(self):
+        self.slots = asyncio.Semaphore(MAX_CONCURRENT_USER_POLLS)
+        self.event_slots = asyncio.Semaphore(max(1, MAX_CONCURRENT_USER_POLLS // 2))
+        self.pending: dict[str, asyncio.Task] = {}
+
+    async def close(self):
+        tasks = list(self.pending.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @observe("api.message_notifications.run_message_notification_cycle")
 async def run_message_notification_cycle(
     get_client: Callable[[str], Awaitable[Any]],
@@ -1123,12 +1138,11 @@ async def run_message_notification_cycle(
     *,
     get_dsb_plan: DsbPlanLoader | None = None,
     now: datetime | None = None,
+    scheduler: _PollState | None = None,
 ) -> None:
-    """Run one bounded polling cycle for all enabled users."""
+    """Standalone cycles drain all work. Scheduled cycles await push users only."""
     users = await get_enabled_notification_users()
-    semaphore = asyncio.Semaphore(MAX_CONCURRENT_USER_POLLS)
-    # Keep at least half the polling slots available for existing push users.
-    event_slots = asyncio.Semaphore(max(1, MAX_CONCURRENT_USER_POLLS // 2))
+    state = scheduler or _PollState()
     dsb_plans: Dict[str, asyncio.Future[DsbPlanObservation]] = {}
 
     async def load_dsb_plan(school_id: str) -> DsbPlanObservation:
@@ -1139,7 +1153,7 @@ async def run_message_notification_cycle(
         return await dsb_plans[school_id]
 
     async def check_with_limit(user: Dict[str, Any]) -> None:
-        async with (event_slots if user.get("mcp_only") else nullcontext()), semaphore:
+        async with (state.event_slots if user.get("mcp_only") else nullcontext()), state.slots:
             try:
                 # Keep polling inside the account deletion barrier. The user list is a
                 # snapshot, so re-check the persisted account after acquiring
@@ -1177,9 +1191,19 @@ async def run_message_notification_cycle(
             except Exception as error:
                 logger.warning("Message notification poll crashed: %s", error)
 
-    await asyncio.gather(
-        *(check_with_limit(user) for user in users), return_exceptions=True
-    )
+    foreground = []
+    for user in users:
+        user_id = user["user_id"]
+        # A device may have been added since the previous snapshot.
+        if user_id in state.pending:
+            continue
+        if scheduler and user.get("mcp_only"):
+            task = asyncio.create_task(check_with_limit(user))
+            state.pending[user_id] = task
+            task.add_done_callback(lambda _, uid=user_id: state.pending.pop(uid))
+        else:
+            foreground.append(check_with_limit(user))
+    await asyncio.gather(*foreground, return_exceptions=True)
 
 
 async def run_message_notification_scheduler(
@@ -1191,6 +1215,13 @@ async def run_message_notification_scheduler(
 ) -> asyncio.Task:
     """Start the long-running daytime message polling task."""
     async def _loop() -> None:
+        state = _PollState()
+        try:
+            await _ticks(state)
+        finally:
+            await state.close()
+
+    async def _ticks(state: _PollState) -> None:
         logger.info("Message notification scheduler started")
         last_dsb_slot = None
         while True:
@@ -1201,7 +1232,7 @@ async def run_message_notification_scheduler(
                     last_dsb_slot = dsb_slot
                 await run_message_notification_cycle(
                     get_client, invalidate_cache, get_preferences,
-                    get_dsb_plan=get_dsb_plan if poll_dsb else None,
+                    get_dsb_plan=get_dsb_plan if poll_dsb else None, scheduler=state,
                 )
             except asyncio.CancelledError:
                 raise

@@ -739,7 +739,7 @@ def test_scheduler_passes_dsb_loader_once_per_five_minute_berlin_slot(monkeypatc
         hour, minute = next(moments)
         return poll_slot(datetime(2026, 8, 28, hour, minute, tzinfo=berlin))
 
-    async def cycle(*args, get_dsb_plan=None):
+    async def cycle(*args, get_dsb_plan=None, scheduler=None):
         observed.append(get_dsb_plan is not None)
 
     async def sleep(_seconds):
@@ -751,9 +751,7 @@ def test_scheduler_passes_dsb_loader_once_per_five_minute_berlin_slot(monkeypatc
 
     monkeypatch.setattr(notifications, "_dsb_poll_slot", next_slot)
     monkeypatch.setattr(notifications, "run_message_notification_cycle", cycle)
-    monkeypatch.setattr(notifications, "asyncio", SimpleNamespace(
-        create_task=asyncio.create_task, sleep=sleep, CancelledError=asyncio.CancelledError,
-    ))
+    monkeypatch.setattr(asyncio, "sleep", sleep)
 
     async def scenario():
         scheduler = await notifications.run_message_notification_scheduler(None, get_dsb_plan=fetch_plan)
@@ -1786,5 +1784,46 @@ def test_native_read_cannot_refill_invalidated_plan(monkeypatch, via_options):
             assert (await api.get_vertretungsplan(auth=auth))["plan"] == "old"
         for expected in ("new", "new"):
             assert (await api.get_vertretungsplan(auth=auth))["plan"] == expected
+
+    asyncio.run(scenario())
+
+
+def test_slow_mcp_poll_does_not_block_next_push_tick(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+        second_push = asyncio.Event()
+        calls = []
+        users = [{"user_id": "slow", "mcp_only": True}, {"user_id": "push"}]
+
+        async def check(user, _client):
+            calls.append(user["user_id"])
+            if user.get("mcp_only"):
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            elif calls.count("push") == 2:
+                second_push.set()
+
+        monkeypatch.setattr(notifications, "SCHEDULER_TICK_SECONDS", 0)
+        monkeypatch.setattr(notifications, "get_enabled_notification_users", AsyncMock(return_value=users))
+        monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", AsyncMock(return_value={"school_id": "test"}))
+        monkeypatch.setattr(notifications, "check_user_messages", check)
+        monkeypatch.setattr(notifications, "check_user_vertretungsplan", AsyncMock())
+        scheduler = await notifications.run_message_notification_scheduler(None)
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(second_push.wait(), 2)
+            assert calls.count("slow") == 1
+            assert not stopped.is_set()
+        finally:
+            scheduler.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await scheduler
+        assert stopped.is_set()
 
     asyncio.run(scenario())

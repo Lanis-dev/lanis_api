@@ -556,7 +556,13 @@ async def deliver_claim(job):
         if not await auth_db.get_refresh_token_by_user_id(job["user_id"]):
             async with store.database(True) as db:
                 await db.execute(
-                    "DELETE FROM mcp_event_subscriptions WHERE id=?", (key[0],)
+                    # A new login can recreate the same subscription ID between
+                    # the credential lookup and this write transaction.
+                    """DELETE FROM mcp_event_subscriptions WHERE id=? AND NOT EXISTS (
+                           SELECT 1 FROM refresh_tokens r
+                           WHERE r.user_id=mcp_event_subscriptions.user_id AND r.expires_at>?
+                       )""",
+                    (key[0], datetime.now(timezone.utc).replace(tzinfo=None)),
                 )
             return
         async with store.database() as db:

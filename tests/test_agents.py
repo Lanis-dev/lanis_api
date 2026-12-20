@@ -3363,3 +3363,38 @@ def test_mcp_retries_event_after_callback_rotation(environment, monkeypatch, sta
             assert not await store.one(db, "SELECT 1 FROM mcp_event_outbox")
 
     asyncio.run(scenario())
+
+
+def test_stale_delivery_cleanup_preserves_subscription_after_login(environment, monkeypatch):
+    from api import mcp_events
+
+    async def scenario():
+        user = HEAD["X-Session-Token"]
+        original = await auth_db.get_refresh_token_by_user_id(user)
+        await auth_db.delete_refresh_token_by_session_id(original["session_id"])
+        lookup = auth_db.get_refresh_token_by_user_id
+
+        async def sign_in_after_lookup(user_id):
+            assert await lookup(user_id) is None
+            await auth_db.store_refresh_token(user_id, "5201", "alice", "synthetic")
+            async with store.database(True) as db:
+                await db.execute(
+                    "INSERT INTO mcp_event_subscriptions VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    ("sub", user_id, "grant", mcp_events.MESSAGE, None, "url", "callback", 0, time.time()+60, 0),
+                )
+                await db.execute("INSERT INTO mcp_event_outbox VALUES ('sub', 'new', '{}', 0, 0)")
+            return None
+
+        async def unavailable(*args):
+            return False
+
+        monkeypatch.setattr(mcp_events, "delivery_module_allowed", unavailable)
+        monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", sign_in_after_lookup)
+        await mcp_events.deliver_claim({
+            "subscription_id": "sub", "event_id": "old", "attempts": 0,
+            "grant_id": "grant", "user_id": user, "payload": "{}",
+        })
+        async with store.database() as db:
+            assert await store.one(db, "SELECT 1 FROM mcp_event_outbox WHERE event_id='new'")
+
+    asyncio.run(scenario())
