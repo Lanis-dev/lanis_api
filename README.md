@@ -313,6 +313,12 @@ without a registered push device. Poll cadence and feed availability still
 apply. For timetable events, use the own-class setting. Each subscription
 baselines silently on its first successful poll for each feed.
 
+DSBmobile polling uses the latest available plan. If a device registers
+during an active account poll, its check runs after that poll finishes.
+A delay past the five-minute slot or the end of the polling window can
+miss a substitution visible only during that slot. LANIS does not archive
+previous plans for replay.
+
 After a message event, use `lanis_messages` for current headers. MCP-only
 polls preserve previously opened conversation bodies. Without
 `messages:mark-read`, `lanis_message` can only return cached content, which
@@ -340,6 +346,11 @@ share the same lock. A callback can briefly delay revocation or permission
 changes for its grant. Each subscription retains up to 256 pending events.
 When full, later polls reconsider changes still visible once space opens.
 Transient changes during that interval may be missed.
+
+When rotating a signing secret, accept both keys during verification and
+until requests signed with the old key have drained. A successful challenge
+can precede the refresh commit. LANIS signs with both keys for five minutes
+after rotation. A 401 or 403 during a pending refresh gets a bounded retry.
 
 Before rolling back to a build without MCP logout cleanup, stop all API
 processes and delete the rows in `mcp_event_subscriptions` from the auth

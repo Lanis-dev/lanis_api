@@ -3334,9 +3334,9 @@ def test_unchanged_native_push_poll_keeps_cache_without_mcp_subscription(environ
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("status", [401, 410])
+@pytest.mark.parametrize("status, during_verify", [(401, False), (410, False), (401, True), (403, True)])
 @pytest.mark.parametrize("last_attempt", [False, True])
-def test_mcp_retries_event_after_callback_rotation(environment, monkeypatch, status, last_attempt):
+def test_mcp_retries_event_after_callback_rotation(environment, monkeypatch, status, during_verify, last_attempt):
     import hmac
     import json
 
@@ -3351,15 +3351,27 @@ def test_mcp_retries_event_after_callback_rotation(environment, monkeypatch, sta
                     "secret": "whsec_" + base64.b64encode(b"a" * 32).decode()}
         params = {"name": mcp_events.MESSAGE, "delivery": delivery}
         attempts = []
+        verifying = asyncio.Event()
+        finish = asyncio.Event()
+        refresh = None
 
         async def receiver(url, body, headers, *, verification=False, expires=None):
+            nonlocal refresh
             if verification:
+                if during_verify and len(attempts) == 1:
+                    verifying.set()
+                    await finish.wait()
                 return 200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()
             assert json.loads(body) == {}
             attempts.append(headers["webhook-id"])
             if len(attempts) == 1:
                 delivery["secret"] = "whsec_" + base64.b64encode(b"b" * 32).decode()
-                await mcp_events.change_subscription(grant, "events/subscribe", params)
+                rotation = mcp_events.change_subscription(grant, "events/subscribe", params)
+                if during_verify:
+                    refresh = asyncio.create_task(rotation)
+                    await asyncio.wait_for(verifying.wait(), 2)
+                else:
+                    await rotation
                 return status, b""
             signed = f"{headers['webhook-id']}.{headers['webhook-timestamp']}.".encode() + body
             expected = [
@@ -3383,6 +3395,9 @@ def test_mcp_retries_event_after_callback_rotation(environment, monkeypatch, sta
                 (sub["id"], prior),
             )
         assert await mcp_events.deliver_batch(limit=1)
+        if refresh:
+            finish.set()
+            await refresh
         async with store.database(True) as db:
             await db.execute("UPDATE mcp_event_outbox SET due=0 WHERE attempts=?", (prior + 1,))
         assert await mcp_events.deliver_batch(limit=1)

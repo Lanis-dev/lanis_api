@@ -638,7 +638,11 @@ async def deliver_claim(job):
                 )
                 if not current:
                     return
-                if current["callback"] != sub["callback"] or current["expires"] != sub["expires"]:
+                # A receiver may start using the new secret during verification,
+                # before its refresh commits. Only auth failures need this grace.
+                refreshing = status in (401, 403) and key[0] in _subscription_cancellations
+                if (refreshing or current["callback"] != sub["callback"]
+                        or current["expires"] != sub["expires"]):
                     # A superseded response cannot reject the refreshed callback.
                     # Keep attempt numbers monotonic and allow at most one extra claim.
                     if attempt == MAX_ATTEMPTS:
