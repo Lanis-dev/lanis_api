@@ -3029,6 +3029,14 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                 assert await store.one(
                     db, "SELECT event_id FROM mcp_event_outbox WHERE event_id='pending-plan-event'"
                 ) is None
+            # A queued snapshot must not fetch after the final grant edit and 410.
+            stale_client = AsyncMock()
+            stale_dsb = AsyncMock()
+            when = day + timedelta(hours=4)
+            await notifications.check_user_messages(prefs, stale_client, now=when)
+            await notifications.check_user_vertretungsplan(prefs, stale_client, now=when, get_dsb_plan=stale_dsb)
+            stale_client.assert_not_awaited()
+            stale_dsb.assert_not_awaited()
             plan = (await rpc("events/subscribe", timetable)).json()["result"]
             async with store.database(True) as db:
                 await db.execute("UPDATE mcp_event_subscriptions SET expires=0 WHERE id=?", (plan["id"],))

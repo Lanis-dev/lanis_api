@@ -362,6 +362,28 @@ async def dispatch(grant, method, params):
     return await change_subscription(grant, method, params)
 
 
+async def poll_allowed(user_id, name):
+    """Revalidate the scheduler snapshot before starting a device-less poll."""
+    if not enabled():
+        return False
+    async with store.database() as db:
+        async with db.execute(
+            """SELECT g.data FROM mcp_event_subscriptions s
+               JOIN notification_preferences p ON p.user_id=s.user_id
+               JOIN agent_grants g ON g.id=s.grant_id AND g.user_id=s.user_id AND NOT g.revoked
+               WHERE s.user_id=? AND s.name=? AND s.expires>?
+                 AND p.enabled AND CASE WHEN s.name=?
+                     THEN p.messages_enabled
+                     ELSE p.vertretungsplan_enabled AND p.vertretungsplan_class_mode='own'
+                 END""",
+            (user_id, name, time.time(), MESSAGE),
+        ) as cursor:
+            async for row in cursor:
+                if permitted(name, json.loads(row["data"])["scopes"]):
+                    return True
+    return False
+
+
 async def record_poll(
     user_id, name, source, revisions, *, started_at, eligible=None, scope="", before_enqueue=None
 ):

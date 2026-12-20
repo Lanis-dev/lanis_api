@@ -1697,6 +1697,7 @@ def test_mcp_poll_invalidates_cached_reads_before_recording(monkeypatch, with_de
 
     async def scenario():
         events = notifications.mcp_events
+        monkeypatch.setattr(events, "poll_allowed", AsyncMock(return_value=True))
         cache = AuthManager()
         user_id = "synthetic-poll"
         user = {"user_id": user_id, "enabled": True, "vertretungsplan_enabled": True,
@@ -1885,7 +1886,8 @@ def test_new_push_device_gets_current_dsb_slot_after_mcp_poll(monkeypatch, queue
     asyncio.run(scenario())
 
 
-def test_delayed_mcp_poll_shares_only_current_dsb_slot(monkeypatch):
+@pytest.mark.parametrize("initial_dsb", [False, True])
+def test_delayed_mcp_poll_shares_only_current_dsb_slot(monkeypatch, initial_dsb):
     from unittest.mock import AsyncMock
 
     async def scenario():
@@ -1898,22 +1900,31 @@ def test_delayed_mcp_poll_shares_only_current_dsb_slot(monkeypatch):
         async def plan(user, _client, *, get_dsb_plan, **kwargs):
             if user["user_id"] == "slow":
                 await release.wait()
-            observed.append(await get_dsb_plan("school"))
+            if get_dsb_plan:
+                observed.append(await get_dsb_plan("school"))
 
-        monkeypatch.setattr(notifications, "_dsb_poll_slot", lambda now: slot)
+        monkeypatch.setattr(notifications, "_dsb_poll_slot", lambda now: now)
         monkeypatch.setattr(notifications, "get_enabled_notification_users", AsyncMock(return_value=users))
         monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", AsyncMock(return_value={"school_id": "school"}))
         monkeypatch.setattr(notifications, "check_user_messages", AsyncMock())
         monkeypatch.setattr(notifications, "check_user_vertretungsplan", plan)
-        load = AsyncMock(side_effect=[(1, {}), (2, {})])
+        previous = AsyncMock(return_value=(1, {}))
+        current = AsyncMock(return_value=(2, {}))
         try:
-            await notifications.run_message_notification_cycle(None, scheduler=state, get_dsb_plan=load)
+            await notifications.run_message_notification_cycle(
+                None, scheduler=state, get_dsb_plan=previous if initial_dsb else None,
+                now=slot,
+            )
             slot = 2
-            await notifications.run_message_notification_cycle(None, scheduler=state, get_dsb_plan=load)
+            await notifications.run_message_notification_cycle(
+                None, scheduler=state, get_dsb_plan=current, now=slot,
+            )
             release.set()
             await asyncio.wait_for(state.pending["slow"], 2)
-            assert observed == [(1, {}), (2, {}), (2, {})]
-            assert load.await_count == 2
+            expected = [(1, {})] if initial_dsb else []
+            assert observed == [*expected, (2, {}), (2, {})]
+            assert previous.await_count == int(initial_dsb)
+            current.assert_awaited_once_with("school")
         finally:
             await state.close()
 
@@ -1925,6 +1936,7 @@ def test_device_less_polls_skip_native_apps_missing_from_manifest(monkeypatch):
 
     async def scenario():
         events = notifications.mcp_events
+        monkeypatch.setattr(events, "poll_allowed", AsyncMock(return_value=True))
         user = {"user_id": "synthetic", "enabled": True, "vertretungsplan_enabled": True,
                 "mcp_events": {events.MESSAGE, events.TIMETABLE}}
         portal = SimpleNamespace(
