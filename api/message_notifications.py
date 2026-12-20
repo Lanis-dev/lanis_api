@@ -862,11 +862,12 @@ async def _deliver_plan_updates(
         new_ids = [entry_id for entry_id in snapshot if entry_id not in previous_entries]
 
     # The DSB loader refreshes its school-wide cache during the fetch.
-    cache_ready = True
-    record_events = event_poll_started is not None and mcp_events.enabled()
-    if not dsb and (new_ids or record_events):
-        cache_ready = await _invalidate_poll_cache(invalidate_cache, user_id, "/vertretungsplan")
-    if cache_ready and record_events:
+    async def invalidate_plan():
+        return await _invalidate_poll_cache(invalidate_cache, user_id, "/vertretungsplan")
+
+    push_changed = not dsb and subscriptions and new_ids
+    cache_ready = not push_changed or await invalidate_plan()
+    if cache_ready and event_poll_started is not None and mcp_events.enabled():
         source = "dsb" if dsb else "native"
         try:
             await mcp_events.record_poll(
@@ -874,6 +875,7 @@ async def _deliver_plan_updates(
                 {hashlib.sha256(f"{source}:{item}".encode()).hexdigest(): item
                  for item in snapshot},
                 started_at=event_poll_started,
+                before_enqueue=None if dsb or push_changed else invalidate_plan,
                 scope=hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest(),
             )
         except aiosqlite.Error:

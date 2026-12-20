@@ -2811,7 +2811,9 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             async def poll(step):
                 when = day + timedelta(minutes=step * 15)
                 await notifications.check_user_messages(prefs, get_client, now=when, invalidate_cache=invalidate)
-                await notifications.check_user_vertretungsplan(prefs, get_client, now=when, get_dsb_plan=dsb_plan)
+                await notifications.check_user_vertretungsplan(
+                    prefs, get_client, now=when, get_dsb_plan=dsb_plan, invalidate_cache=invalidate,
+                )
 
             # A stale polling snapshot must not override a preference change.
             async with store.database(True) as db:
@@ -2841,7 +2843,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             invalidate.assert_not_awaited()  # A silent baseline preserves cached bodies.
             portal.periods["8A"] += 1
             await poll(2)
-            invalidate.assert_not_awaited()  # No new messages.
+            invalidate.assert_not_awaited()  # No new messages or own-class substitutions.
             assert not await mcp_events.deliver_batch(limit=1)
             day += timedelta(minutes=15)
 
@@ -3223,5 +3225,26 @@ def test_replay_revokes_before_callback_drain_even_if_cancelled(environment, mon
                     replay.cancel()
                     await asyncio.gather(replay, return_exceptions=True)
             assert await agents.authenticate(rotated["access_token"]) is None
+
+    asyncio.run(scenario())
+
+
+def test_unchanged_native_push_poll_keeps_cache_without_mcp_subscription(environment, monkeypatch):
+    from api import message_notifications as notifications
+
+    monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
+
+    async def scenario():
+        user = HEAD["X-Session-Token"]
+        cache = api_module.AuthManager()
+        await cache.set_cache(user, "/vertretungsplan", "cached")
+        scope = {"mode": "own", "classes": ["7a"]}
+        entries = {"existing": ""}
+        await notifications._deliver_plan_updates(
+            user, {"scope": scope, "entries": entries}, scope, entries, {},
+            [{"endpoint": "https://push.example/device"}],
+            event_poll_started=time.time(), invalidate_cache=cache.invalidate_endpoint_cache,
+        )
+        assert await cache.get_cached(user, "/vertretungsplan") == "cached"
 
     asyncio.run(scenario())
