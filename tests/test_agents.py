@@ -2764,10 +2764,29 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             assert subscribed["id"] == refreshed["id"] and len(callbacks) == 1
             date = datetime.fromisoformat(refreshed["refreshBefore"])
             assert 0 < (date - datetime.now(timezone.utc)).total_seconds() <= 86400
-            replacing_id = subscribed["id"]
-            rotated = (await rpc("events/subscribe", params(
-                arguments={"conversation_id": "match"}, signing_secret=replacement
-            ))).json()["result"]
+            # Pause an old-key renewal after it obtains verification credit.
+            grant = await agents.authenticate(alice)
+            original_lock = mcp_events.account_lifecycle_lock
+            ready, resume = asyncio.Event(), asyncio.Event()
+
+            async def delay_renewal(owner):
+                if asyncio.current_task() is renewal:
+                    ready.set()
+                    await resume.wait()
+                return await original_lock(owner)
+
+            with monkeypatch.context() as pending:
+                pending.setattr(mcp_events, "account_lifecycle_lock", delay_renewal)
+                renewal = asyncio.create_task(mcp_events.change_subscription(grant, "events/subscribe", message))
+                await asyncio.wait_for(ready.wait(), 2)
+                replacing_id = subscribed["id"]
+                rotated = (await rpc("events/subscribe", params(
+                    arguments={"conversation_id": "match"}, signing_secret=replacement
+                ))).json()["result"]
+                resume.set()
+                with pytest.raises(mcp_events.RPCError) as stale:
+                    await renewal
+                assert stale.value.error["code"] == -32000
             assert rotated["id"] == subscribed["id"] and len(callbacks) == 2
             rotated_id, replacing_id = rotated["id"], None
 

@@ -255,14 +255,19 @@ async def change_subscription(grant, method, params):
     async with (
         store.database() as db,
         db.execute(
-            """SELECT callback, verified FROM mcp_event_subscriptions
-               WHERE grant_id=? AND url_hash=? AND verified>? AND expires>?""",
-            (grant_id, url_hash, now - VERIFICATION_SECONDS, now),
+            """SELECT id, callback, verified FROM mcp_event_subscriptions
+               WHERE grant_id=? AND url_hash=? AND expires>?""",
+            (grant_id, url_hash, now),
         ) as cursor,
     ):
-        recent = await cursor.fetchall()
+        active = await cursor.fetchall()
+    # Read the callback generation and verification credit in one snapshot.
+    observed = next((row["callback"] for row in active if row["id"] == subscription_id), None)
     verified = next(
-        (row["verified"] for row in recent if callback_data(row)["secret"] == secret),
+        (row["verified"] for row in active
+         if row["verified"] > now - VERIFICATION_SECONDS
+         and (observed is None or row["id"] == subscription_id)
+         and callback_data(row)["secret"] == secret),
         None,
     )
     if cancelled.is_set():
@@ -303,6 +308,10 @@ async def change_subscription(grant, method, params):
             "SELECT callback FROM mcp_event_subscriptions WHERE id=?",
             (subscription_id,),
         )
+        # Each write encrypts with a fresh nonce. A concurrent refresh, deletion
+        # or recreation invalidates the callback we verified outside the lock.
+        if (existing["callback"] if existing else None) != observed:
+            raise RPCError(-32000, "Subscription changed during verification")
         callback = {"url": raw_url, "secret": secret}
         if existing:
             previous = callback_data(existing)

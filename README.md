@@ -353,8 +353,21 @@ can precede the refresh commit. LANIS signs with both keys for five minutes
 after rotation. A 401 or 403 during a pending refresh gets a bounded retry.
 
 Before rolling back to a build without MCP logout cleanup, stop all API
-processes and delete the rows in `mcp_event_subscriptions` from the auth
-database. Its cleanup trigger removes checkpoints and queued deliveries.
+processes. Older builds cannot display pending OAuth consent requests that
+include `events:subscribe`. Allow ten minutes for those requests to expire
+before starting the older build, or remove only those requests from the
+auth database while stopped. Clients must restart consent without the Events
+scope. Other pending requests can remain.
+
+```sql
+DELETE FROM agent_requests
+WHERE EXISTS (
+    SELECT 1 FROM json_each(agent_requests.data, '$.scopes')
+    WHERE value = 'events:subscribe'
+);
+```
+
+Also delete the rows in `mcp_event_subscriptions` from the auth database. Its cleanup trigger removes checkpoints and queued deliveries.
 Verify all three tables are empty before restarting. If already rolled back,
 perform this cleanup before re-enabling Events. Users must subscribe again.
 
