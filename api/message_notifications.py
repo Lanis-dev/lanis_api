@@ -341,10 +341,13 @@ def _dsb_poll_slot(now: datetime | None = None) -> datetime | None:
 
 
 def _is_due(state: Dict[str, Any] | None, interval_minutes: int, now: datetime, *, mcp_only=False) -> bool:
-    if not state or (state.get("mcp_only_poll") and not mcp_only) or not state.get("checked_at"):
+    state = state or {}
+    timestamp = state.get("mcp_checked_at") if mcp_only else None
+    timestamp = timestamp or state.get("checked_at")
+    if not timestamp:
         return True
     try:
-        checked_at = datetime.fromisoformat(str(state["checked_at"]))
+        checked_at = datetime.fromisoformat(str(timestamp))
     except ValueError:
         return True
     if checked_at.tzinfo is None:
@@ -403,15 +406,20 @@ def _get_pending_deliveries(
     return pending
 
 
+def _set_poll_time(state: Dict[str, Any], timestamp: str, *, mcp_only: bool) -> None:
+    # Older workers read checked_at as the last push poll, including after rollback.
+    if mcp_only:
+        state["mcp_checked_at"] = timestamp
+    else:
+        state["checked_at"] = timestamp
+        state.pop("mcp_checked_at", None)
+
+
 async def _record_poll_attempt(
     user_id: str, previous_state: Dict[str, Any] | None, checked_at: datetime, *, mcp_only=False
 ) -> None:
     state = dict(previous_state) if isinstance(previous_state, dict) else {}
-    state["checked_at"] = checked_at.isoformat()
-    if mcp_only:
-        state["mcp_only_poll"] = True
-    else:
-        state.pop("mcp_only_poll", None)
+    _set_poll_time(state, checked_at.isoformat(), mcp_only=mcp_only)
     try:
         await save_message_notification_state(user_id, state)
     except Exception as error:
@@ -1014,9 +1022,9 @@ async def check_user_vertretungsplan(
         except Exception as error:
             logger.warning("Vertretungsplan preferences read failed for %s: %s", user_id, error)
             if native_checked_at is not None:
-                await save_vertretungsplan_notification_state(
-                    user_id, {**previous_state, "checked_at": native_checked_at, "mcp_only_poll": not subscriptions}
-                )
+                next_state = dict(previous_state)
+                _set_poll_time(next_state, native_checked_at, mcp_only=not subscriptions)
+                await save_vertretungsplan_notification_state(user_id, next_state)
             return False
         if not current_user.get("enabled") or not current_user.get("vertretungsplan_enabled", False):
             return False
@@ -1026,11 +1034,7 @@ async def check_user_vertretungsplan(
 
     next_state = dict(previous_state)
     if native_checked_at is not None:
-        next_state["checked_at"] = native_checked_at
-        if subscriptions:
-            next_state.pop("mcp_only_poll", None)
-        else:
-            next_state["mcp_only_poll"] = True
+        _set_poll_time(next_state, native_checked_at, mcp_only=not subscriptions)
     native_available = (
         native_checked_at is not None
         and plan_result.get("success")

@@ -2834,8 +2834,11 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             # A device was removed after the push consumer established its own baseline.
             scope = notifications._vertretungsplan_scope(prefs, "7B")
             old_plan = {"scope": scope, "entries": {}}
-            await auth_db.save_message_notification_state(user_id, {"conversations": {}})
-            await auth_db.save_vertretungsplan_notification_state(user_id, {**old_plan, "dsb": old_plan})
+            push_time = day.isoformat()
+            await auth_db.save_message_notification_state(user_id, {"conversations": {}, "checked_at": push_time})
+            await auth_db.save_vertretungsplan_notification_state(
+                user_id, {**old_plan, "dsb": old_plan, "checked_at": push_time}
+            )
             portal.revision += 1
             portal.periods["7B"] += 1
             await poll(1)
@@ -2929,6 +2932,13 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             portal.available = False
             await poll(4)
             portal.available = True
+            # A rolled-back worker only reads checked_at. MCP polls must leave it untouched.
+            when = day + timedelta(minutes=60)
+            for load in (auth_db.get_message_notification_state, auth_db.get_vertretungsplan_notification_state):
+                state = await load(user_id)
+                assert state["checked_at"] == push_time
+                assert not notifications._is_due(state, 15, when, mcp_only=True)
+                assert notifications._is_due(state, 15, when)
             # Re-registering a device should deliver all three still-visible changes.
             with monkeypatch.context() as push:
                 device = {"endpoint": "https://push.example/device"}
