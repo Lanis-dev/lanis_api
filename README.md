@@ -367,6 +367,21 @@ WHERE EXISTS (
 );
 ```
 
+This build stores Events requests separately from the permission list that
+older Full Access presets copy. If rolling back from an earlier preview
+that included Events in that list, revoke those connections while stopped
+before running the older build or re-enabling Events. Their owners must
+reconnect and explicitly approve Events again. This also covers a rollback
+where the older editor may already have granted Events.
+
+```sql
+UPDATE agent_grants SET revoked = 1
+WHERE EXISTS (
+    SELECT 1 FROM json_each(agent_grants.data, '$.requested_scopes')
+    WHERE value = 'events:subscribe'
+);
+```
+
 Also delete the rows in `mcp_event_subscriptions` from the auth database. Its cleanup trigger removes checkpoints and queued deliveries.
 Verify all three tables are empty before restarting. If already rolled back,
 perform this cleanup before re-enabling Events. Users must subscribe again.

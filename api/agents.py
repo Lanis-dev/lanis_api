@@ -516,8 +516,11 @@ async def decide(request_id: str, body: Decision, auth: Annotated[Any, Depends(o
                 "client_id": data["client_id"],
                 "redirect_origin": urlsplit(data["redirect_uri"]).netloc,
                 "scopes": scopes,
-                "requested_scopes": data["scopes"],
+                # Older Full Access editors copy this entire list into scopes.
+                "requested_scopes": [s for s in data["scopes"] if s != "events:subscribe"],
             }
+            if "events:subscribe" in data["scopes"]:
+                grant["events_requested"] = True
             await db.execute(
                 "INSERT INTO agent_grants(id,user_id,data,created) VALUES(?,?,?,?)",
                 (grant_id, auth.user_id, json.dumps(grant), time.time()),
@@ -680,17 +683,30 @@ async def revoke_token(request: Request):
     return JSONResponse({}, headers=HEADERS)
 
 
+def requested_scopes(grant):
+    ceiling = grant.get("requested_scopes", grant["scopes"])
+    if grant.get("events_requested"):
+        return [*ceiling, "events:subscribe"]
+    return ceiling
+
+
 @router.get("/agents")
 async def list_agents(auth: Annotated[Any, Depends(owner)]):
     from .demo.agents import is_demo_user
     from .hosted_agents import channels
+
+    connections = await store.connections(auth.user_id)
+    for connection in connections:
+        if connection.get("events_requested"):
+            connection["requested_scopes"] = requested_scopes(connection)
+            del connection["events_requested"]
 
     return JSONResponse(
         {
             "channels": {"signal": False, "whatsapp": False}
             if is_demo_user(auth.user_id)
             else channels(),
-            "connections": await store.connections(auth.user_id),
+            "connections": connections,
             "scopes": advertised_scopes(),
             "mcp_url": api_url() + "/mcp",
             "presets": access_presets(list(SCOPES)),
@@ -720,7 +736,7 @@ async def update_agent(
         if not row:
             raise HTTPException(404, "Connection not found.")
         data = json.loads(row["data"])
-        ceiling = data.get("requested_scopes", data["scopes"])
+        ceiling = requested_scopes(data)
         scopes = list(dict.fromkeys(body.scopes))
         if body.mode != "custom":
             scopes = access_presets(ceiling)[body.mode]

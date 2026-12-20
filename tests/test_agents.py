@@ -683,6 +683,37 @@ def test_presets_are_enforced_on_server_and_custom_is_exact(environment, mode):
     asyncio.run(scenario())
 
 
+def test_legacy_full_preset_cannot_grant_events_after_rollback(environment, monkeypatch):
+    import json
+
+    monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
+
+    async def scenario():
+        async with client() as c:
+            cid, code, _ = await request_grant(c, agents.DEFAULT_SCOPES + " events:subscribe")
+            token = (await exchange(c, cid, code)).json()["access_token"]
+            grant = await agents.authenticate(token)
+            route = "/agents/" + grant["id"]
+            update = await c.patch(route, headers=HEAD, json={"name": "Agent", "mode": "full", "scopes": []})
+            assert update.status_code == 200
+            async with store.database(True) as db:
+                row = await store.one(db, "SELECT data FROM agent_grants WHERE id=?", (grant["id"],))
+                data = json.loads(row["data"])
+                assert "events:subscribe" not in data["scopes"]
+                # The rollback build copies the entire stored ceiling for Full Access.
+                data["scopes"] = data["requested_scopes"]
+                await db.execute("UPDATE agent_grants SET data=? WHERE id=?", (json.dumps(data), grant["id"]))
+            assert set((await agents.authenticate(token))["scopes"]) == set(agents.SCOPES)
+            connection = (await c.get("/agents", headers=HEAD)).json()["connections"][0]
+            assert "events:subscribe" in connection["requested_scopes"]
+            custom = ["messages:read", "events:subscribe"]
+            update = await c.patch(route, headers=HEAD, json={"name": "Agent", "mode": "custom", "scopes": custom})
+            assert update.status_code == 200
+            assert (await agents.authenticate(token))["scopes"] == custom
+
+    asyncio.run(scenario())
+
+
 def test_full_preset_cannot_expand_client_requested_scope(environment):
     async def scenario():
         async with client() as c:
