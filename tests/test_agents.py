@@ -2838,7 +2838,20 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             async with store.database(True) as db:
                 assert not await store.one(db, "SELECT 1 FROM mcp_event_checkpoints")
                 await db.execute("UPDATE notification_preferences SET messages_enabled=1, vertretungsplan_class_mode='own'")
+            # A delayed MCP-only header response must not undo newer reads,
+            # even for the conversation outside the subscription filter.
+            from api import message_read_state
+            newer = portal.nachrichten_get_headers()
+            for row in newer["conversations"]:
+                row["last_message_id"] = "newer"
+            await message_read_state.overlay_headers(user_id, newer, preserve=True)
+            for row in newer["conversations"]:
+                await message_read_state.mark_opened(user_id, row["id"])
             await poll(0)
+            for row in newer["conversations"]:
+                assert await message_read_state.current_activity(user_id, row["id"]) == message_read_state.signature(row)
+            reread = await message_read_state.overlay_headers(user_id, newer, fresh=False)
+            assert all(not row["unread"] for row in reread["conversations"])
             assert not await mcp_events.deliver_batch(limit=1)
             stale_start = time.time()
             await auth_db.save_notification_preferences(user_id, {"enabled": False})

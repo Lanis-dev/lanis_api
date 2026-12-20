@@ -1738,7 +1738,6 @@ def test_mcp_poll_invalidates_cached_reads_before_recording(monkeypatch, with_de
         devices = [{"endpoint": "https://push.example/device"}] if with_device else []
         monkeypatch.setattr(notifications, "get_push_subscriptions", AsyncMock(return_value=devices))
         monkeypatch.setattr(notifications, "_send_push_payloads", AsyncMock(return_value={}))
-        monkeypatch.setattr(notifications, "overlay_headers", lambda _, result: asyncio.sleep(0, result))
         now = datetime(2026, 8, 28, 10, tzinfo=ZoneInfo("Europe/Berlin"))
         for poll in (notifications.check_user_messages, notifications.check_user_vertretungsplan):
             await poll(user, AsyncMock(return_value=portal), now=now, invalidate_cache=cache.invalidate_endpoint_cache)

@@ -728,7 +728,8 @@ async def check_user_messages(
                 await _record_poll_attempt(user_id, previous_state, local_now, mcp_only=True)
                 return False
         started_at, result = await run_in_threadpool(_observe_fetch, client.nachrichten_get_headers, "All", 0)
-        result = await overlay_headers(user_id, result)
+        # Only the existing push path may advance account-wide read overrides.
+        result = await overlay_headers(user_id, result, persist=bool(subscriptions))
     except Exception as error:
         logger.warning("Message notification poll failed for %s: %s", user_id, error)
         await _record_poll_attempt(user_id, previous_state, local_now, mcp_only=not subscriptions)

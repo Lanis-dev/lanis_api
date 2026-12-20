@@ -37,8 +37,8 @@ def is_unread(row):
     return str(value).lower() in {"true", "1", "yes"}
 
 
-async def overlay_headers(user_id, result, *, preserve=False, fresh=True):
-    """Preserve unread messages before sync and merge state into all header reads."""
+async def overlay_headers(user_id, result, *, preserve=False, fresh=True, persist=True):
+    """Merge saved flags. Fresh observations can be evaluated without updating overrides."""
     if not isinstance(result, dict) or not result.get("success"):
         return result
     result = copy.deepcopy(result)
@@ -64,7 +64,7 @@ async def overlay_headers(user_id, result, *, preserve=False, fresh=True):
             # Keep the override tied to the latest activity shown to the user.
             # Otherwise opening a newer body clears only the old signature and
             # cached headers immediately make that conversation unread again.
-            if fresh and (previous or (preserve and unread)):
+            if persist and fresh and (previous or (preserve and unread)):
                 await db.execute(
                     "INSERT OR REPLACE INTO message_read_overrides VALUES (?, ?, ?, ?)",
                     (user_id, identifier, activity, int(unread)),
