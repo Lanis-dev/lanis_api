@@ -448,7 +448,7 @@ def test_vertretungsplan_splits_whitespace_delimited_classes():
             {
                 "date": "28.08.2026",
                 "substitutions": [
-                    {"stunde": "1", "klasse": "10a 10b", "fach": "Mathe"}
+                    {"stunde": "1", "klasse": "10 a 10b", "fach": "Mathe"}
                 ],
             }
         ],
@@ -540,7 +540,7 @@ def test_vertretungsplan_poll_baselines_then_notifies_for_a_new_own_class_entry(
 
     async def send_push(_user_id, deliveries, **_kwargs):
         sent_payloads.extend(payload for _subscription, payload in deliveries.values())
-        return {endpoint: "delivered" for endpoint in deliveries}
+        return {endpoint: "retry" if len(sent_payloads) == 1 else "delivered" for endpoint in deliveries}
 
     monkeypatch.setattr(notifications, "get_vertretungsplan_notification_state", get_state)
     monkeypatch.setattr(notifications, "save_vertretungsplan_notification_state", save_state)
@@ -565,7 +565,7 @@ def test_vertretungsplan_poll_baselines_then_notifies_for_a_new_own_class_entry(
     }
 
     class FakeClient:
-        plans = [baseline, changed]
+        plans = [baseline, changed, {"success": True, "available": False, "days": []}]
 
         def vertretungsplan_get_plan(self, _include_raw):
             return self.plans.pop(0)
@@ -596,8 +596,12 @@ def test_vertretungsplan_poll_baselines_then_notifies_for_a_new_own_class_entry(
             user, get_client, now.replace(minute=15)
         )
 
+        entries = state["entries"]
+        assert not await notifications.check_user_vertretungsplan(user, get_client, now.replace(minute=30))
+        assert state["entries"] == entries and "pending_deliveries" not in state
+
     asyncio.run(scenario())
-    assert len(sent_payloads) == 1
+    assert len(sent_payloads) == 2 and sent_payloads[0] == sent_payloads[1]
     assert "10a" in sent_payloads[0]["body"]
     assert "10b" not in sent_payloads[0]["body"]
 
@@ -735,7 +739,7 @@ def test_scheduler_passes_dsb_loader_once_per_five_minute_berlin_slot(monkeypatc
         hour, minute = next(moments)
         return poll_slot(datetime(2026, 8, 28, hour, minute, tzinfo=berlin))
 
-    async def cycle(*args, get_dsb_plan=None):
+    async def cycle(*args, get_dsb_plan=None, scheduler=None):
         observed.append(get_dsb_plan is not None)
 
     async def sleep(_seconds):
@@ -747,9 +751,7 @@ def test_scheduler_passes_dsb_loader_once_per_five_minute_berlin_slot(monkeypatc
 
     monkeypatch.setattr(notifications, "_dsb_poll_slot", next_slot)
     monkeypatch.setattr(notifications, "run_message_notification_cycle", cycle)
-    monkeypatch.setattr(notifications, "asyncio", SimpleNamespace(
-        create_task=asyncio.create_task, sleep=sleep, CancelledError=asyncio.CancelledError,
-    ))
+    monkeypatch.setattr(asyncio, "sleep", sleep)
 
     async def scenario():
         scheduler = await notifications.run_message_notification_scheduler(None, get_dsb_plan=fetch_plan)
@@ -1528,7 +1530,7 @@ def test_message_poll_persists_delivery_state_when_stale_cleanup_fails(monkeypat
         return subscriptions
 
     async def run_in_threadpool(func, *args):
-        if args and args[0] == "All":
+        if func is notifications._observe_fetch:
             return func(*args)
         subscription, _payload = args
         sent_endpoints.append(subscription["endpoint"])
@@ -1587,3 +1589,369 @@ def test_message_poll_persists_delivery_state_when_stale_cleanup_fails(monkeypat
     asyncio.run(scenario())
     assert sent_endpoints == ["https://push.example/one", "https://push.example/two"]
     assert "pending_deliveries" not in state
+
+
+def test_shared_dsb_observation_keeps_its_original_fetch_time(monkeypatch):
+    fetched = []
+    observed = {}
+    first_observation = asyncio.Event()
+    clock = iter((100.0, 200.0))
+
+    async def users():
+        return [{"user_id": "user-a"}, {"user_id": "user-b"}]
+
+    async def session(_user_id):
+        return {"school_id": "school-a"}
+
+    async def check_messages(*args, **kwargs):
+        return False
+
+    async def check_plan(user, get_client, *, get_dsb_plan, **kwargs):
+        user_id = user["user_id"]
+        if user_id == "user-b":
+            await first_observation.wait()
+        observed[user_id] = await get_dsb_plan(user["school_id"])
+        first_observation.set()
+
+    def load(school_id):
+        fetched.append(school_id)
+        result = asyncio.get_running_loop().create_future()
+        result.set_result((next(clock), {"success": True}))
+        return result
+
+    monkeypatch.setattr(notifications, "get_enabled_notification_users", users)
+    monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", session)
+    monkeypatch.setattr(notifications, "check_user_messages", check_messages)
+    monkeypatch.setattr(notifications, "check_user_vertretungsplan", check_plan)
+
+    async def scenario():
+        await asyncio.wait_for(
+            notifications.run_message_notification_cycle(None, get_dsb_plan=load),
+            timeout=2,
+        )
+
+    asyncio.run(scenario())
+    assert fetched == ["school-a"]
+    assert observed == {
+        "user-a": (100.0, {"success": True}),
+        "user-b": (100.0, {"success": True}),
+    }
+
+
+def test_dsb_observation_starts_inside_school_lock(monkeypatch):
+    from api import api as lanis_api
+
+    lock = asyncio.Lock()
+    monkeypatch.setattr(lanis_api, "_school_dsb_lock", lock)
+    monkeypatch.setattr(lanis_api, "_school_dsb_credentials", lambda _: ("test", "secret"))
+
+    def timestamp():
+        assert lock.locked()
+        return 123.0
+
+    monkeypatch.setattr(lanis_api, "time", SimpleNamespace(time=timestamp))
+    monkeypatch.setattr(lanis_api, "SchulportalHessenAPI", lambda: SimpleNamespace(
+        dsb_get_substitution_plan=lambda *_: {"success": False}, close=lambda: None,
+    ))
+    assert asyncio.run(lanis_api._refresh_school_dsb_plan("test")) == (123.0, {"success": False})
+
+def test_native_class_matching_normalizes_grade_padding():
+    entry = {"klasse": "08A | 09 B;10c", "Klasse_alt": "Q 1 / E 2"}
+    for label in ("8A", "09b", "10 C", "Q1", "E2"):
+        assert notifications._entry_matches_classes(entry, [label])
+    assert not notifications._entry_matches_classes(entry, ["8B"])
+
+
+def test_mcp_only_accounts_leave_polling_capacity_for_push(monkeypatch):
+    async def scenario():
+        push_started = asyncio.Event()
+        users = [{"user_id": f"event-{i}", "mcp_only": True} for i in range(4)]
+        users.append({"user_id": "push"})
+
+        async def enabled():
+            return users
+
+        async def session(user_id):
+            return {"user_id": user_id}
+
+        async def check(user, _client):
+            if user.get("mcp_only"):
+                await push_started.wait()
+            else:
+                push_started.set()
+
+        monkeypatch.setattr(notifications, "get_enabled_notification_users", enabled)
+        monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", session)
+        monkeypatch.setattr(notifications, "check_user_messages", check)
+        await asyncio.wait_for(notifications.run_message_notification_cycle(None), 2)
+        assert push_started.is_set()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("with_device", [False, True])
+def test_mcp_poll_invalidates_cached_reads_before_recording(monkeypatch, with_device):
+    from unittest.mock import AsyncMock
+
+    from api.api import AuthManager
+
+    async def scenario():
+        events = notifications.mcp_events
+        monkeypatch.setattr(events, "poll_allowed", AsyncMock(return_value=True))
+        cache = AuthManager()
+        user_id = "synthetic-poll"
+        user = {"user_id": user_id, "enabled": True, "vertretungsplan_enabled": True,
+                "mcp_events": {events.MESSAGE, events.TIMETABLE}}
+        endpoints = {"messages": ["/nachrichten/headers", "/nachrichten/conversation"],
+                     "native": ["/vertretungsplan"]}
+        recorded = []
+
+        async def record(owner, name, source, *args, **kwargs):
+            if kwargs.get("before_enqueue"):
+                assert await kwargs["before_enqueue"]()
+            for path in endpoints[source]:
+                expected = "old" if path == "/nachrichten/conversation" and not with_device else None
+                assert await cache.get_cached(owner, path, "variant") == expected
+            recorded.append(source)
+
+        portal = SimpleNamespace(
+            get_apps=lambda: {"success": True, "data": {"entrys": [
+                {"link": "nachrichten.php"}, {"link": "vertretungsplan.php"}
+            ]}},
+            nachrichten_get_headers=lambda *_: {"success": True, "conversations": [
+                {"id": "new", "unread": True, "last_message_id": "1"}]},
+            vertretungsplan_get_plan=lambda *_: {"success": True, "days": [{"substitutions": [
+                {"klasse": "7A", "stunde": "1", "fach": "test"}]}]},
+            benutzer_get_data=lambda: {"success": True, "data": {"klasse": "7A"}},
+        )
+        for paths in endpoints.values():
+            for path in paths:
+                await cache.set_cache(user_id, path, "old", "variant")
+                assert await cache.get_cached(user_id, path, "variant") == "old"
+        monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
+        monkeypatch.setattr(events, "record_poll", record)
+        monkeypatch.setattr(notifications, "get_message_notification_state", AsyncMock(return_value={"conversations": {}}))
+        monkeypatch.setattr(notifications, "get_vertretungsplan_notification_state", AsyncMock(return_value={
+            "scope": {"mode": "own", "classes": ["7a"]}, "entries": {}}))
+        monkeypatch.setattr(notifications, "save_message_notification_state", AsyncMock())
+        monkeypatch.setattr(notifications, "save_vertretungsplan_notification_state", AsyncMock())
+        devices = [{"endpoint": "https://push.example/device"}] if with_device else []
+        monkeypatch.setattr(notifications, "get_push_subscriptions", AsyncMock(return_value=devices))
+        monkeypatch.setattr(notifications, "_send_push_payloads", AsyncMock(return_value={}))
+        now = datetime(2026, 8, 28, 10, tzinfo=ZoneInfo("Europe/Berlin"))
+        for poll in (notifications.check_user_messages, notifications.check_user_vertretungsplan):
+            await poll(user, AsyncMock(return_value=portal), now=now, invalidate_cache=cache.invalidate_endpoint_cache)
+        assert recorded == ["messages", "native"]
+
+    asyncio.run(scenario())
+
+
+def test_no_devices_clear_native_and_dsb_retries_before_early_return(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    now = datetime(2026, 8, 28, 10, tzinfo=ZoneInfo("Europe/Berlin"))
+    retry = {"https://push.example/device": [{"title": "stale"}]}
+    state = {"entries": {"native": "old"}, "checked_at": now.isoformat(),
+             "pending_deliveries": retry, "dsb": {"entries": {"dsb": "old"}, "pending_deliveries": retry}}
+    save = AsyncMock()
+    monkeypatch.setattr(notifications, "get_push_subscriptions", AsyncMock(return_value=[]))
+    monkeypatch.setattr(notifications, "get_vertretungsplan_notification_state", AsyncMock(return_value=state))
+    monkeypatch.setattr(notifications, "save_vertretungsplan_notification_state", save)
+    user = {"user_id": "synthetic-poll", "enabled": True, "vertretungsplan_enabled": True}
+    asyncio.run(notifications.check_user_vertretungsplan(user, None, now=now))
+    save.assert_awaited_once_with("synthetic-poll", {
+        "entries": {"native": "old"}, "checked_at": now.isoformat(), "dsb": {"entries": {"dsb": "old"}},
+    })
+
+@pytest.mark.parametrize("via_options", [False, True])
+def test_native_read_cannot_refill_invalidated_plan(monkeypatch, via_options):
+    from api import api
+
+    async def scenario():
+        cache = api.AuthManager()
+        monkeypatch.setattr(api, "sessions", cache)
+        auth = SimpleNamespace(user_id="synthetic", client=SimpleNamespace(vertretungsplan_get_plan=None))
+        responses = iter(["old", "new"])
+
+        async def fetch(*args):
+            plan = next(responses)
+            if plan == "old":
+                await cache.invalidate_endpoint_cache(auth.user_id, "/vertretungsplan")
+            return {"success": True, "plan": plan}
+
+        monkeypatch.setattr(api, "run_in_threadpool", fetch)
+        if via_options:
+            await cache.set_cache(auth.user_id, "/benutzer", {"success": True, "data": {"klasse": "7A"}})
+            assert (await api.get_vertretungsplan_notification_options(auth=auth))["success"]
+        else:
+            assert (await api.get_vertretungsplan(auth=auth))["plan"] == "old"
+        for expected in ("new", "new"):
+            assert (await api.get_vertretungsplan(auth=auth))["plan"] == expected
+
+    asyncio.run(scenario())
+
+
+def test_slow_mcp_poll_does_not_block_next_push_tick(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+        second_push = asyncio.Event()
+        calls = []
+        users = [{"user_id": "slow", "mcp_only": True}, {"user_id": "push"}]
+
+        async def check(user, _client):
+            calls.append(user["user_id"])
+            if user.get("mcp_only"):
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            elif calls.count("push") == 2:
+                second_push.set()
+
+        monkeypatch.setattr(notifications, "SCHEDULER_TICK_SECONDS", 0)
+        monkeypatch.setattr(notifications, "get_enabled_notification_users", AsyncMock(return_value=users))
+        monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", AsyncMock(return_value={"school_id": "test"}))
+        monkeypatch.setattr(notifications, "check_user_messages", check)
+        monkeypatch.setattr(notifications, "check_user_vertretungsplan", AsyncMock())
+        scheduler = await notifications.run_message_notification_scheduler(None)
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(second_push.wait(), 2)
+            assert calls.count("slow") == 1
+            assert not stopped.is_set()
+        finally:
+            scheduler.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await scheduler
+        assert stopped.is_set()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("queued", [True, False])
+def test_new_push_device_gets_current_dsb_slot_after_mcp_poll(monkeypatch, queued):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        state = notifications._PollState()
+        users = [{"user_id": "alice", "mcp_only": True}]
+        started = asyncio.Event()
+        release = asyncio.Event()
+        observed = []
+
+        async def messages(user, _client):
+            if user.get("mcp_only"):
+                started.set()
+                await release.wait()
+            elif user["user_id"] == "bob":
+                observed.append("bob")
+
+        async def plan(user, _client, *, get_dsb_plan, **kwargs):
+            if user["user_id"] == "alice":
+                observed.append(await get_dsb_plan("school") if get_dsb_plan else None)
+
+        monkeypatch.setattr(notifications, "get_enabled_notification_users", AsyncMock(return_value=users))
+        monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", AsyncMock(return_value={"school_id": "school"}))
+        monkeypatch.setattr(notifications, "check_user_messages", messages)
+        monkeypatch.setattr(notifications, "check_user_vertretungsplan", plan)
+        if queued:
+            state.event_slots = asyncio.Semaphore(0)
+        try:
+            await notifications.run_message_notification_cycle(None, scheduler=state)
+            if not queued:
+                await asyncio.wait_for(started.wait(), 2)
+            users[:] = [{"user_id": "alice"}, {"user_id": "bob"}]
+            fresh = (123.0, {"success": True})
+            await asyncio.wait_for(notifications.run_message_notification_cycle(
+                None, scheduler=state, get_dsb_plan=AsyncMock(return_value=fresh),
+            ), 2)
+            if queued:
+                assert fresh in observed and "bob" in observed
+                assert not started.is_set()
+            else:
+                await asyncio.wait_for(notifications.run_message_notification_cycle(None, scheduler=state), 2)
+                assert observed == ["bob", "bob"]
+                release.set()
+                await asyncio.wait_for(state.pending["alice"], 2)
+                assert observed == ["bob", "bob", None, fresh]
+            assert not state.pending and not state.running and not state.followup
+        finally:
+            await state.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("initial_dsb", [False, True])
+def test_delayed_mcp_poll_shares_only_current_dsb_slot(monkeypatch, initial_dsb):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        state = notifications._PollState()
+        users = [{"user_id": "slow", "mcp_only": True}, {"user_id": "push"}]
+        slot = 1
+        release = asyncio.Event()
+        observed = []
+
+        async def plan(user, _client, *, get_dsb_plan, **kwargs):
+            if user["user_id"] == "slow":
+                await release.wait()
+            if get_dsb_plan:
+                observed.append(await get_dsb_plan("school"))
+
+        monkeypatch.setattr(notifications, "_dsb_poll_slot", lambda now: now)
+        monkeypatch.setattr(notifications, "get_enabled_notification_users", AsyncMock(return_value=users))
+        monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", AsyncMock(return_value={"school_id": "school"}))
+        monkeypatch.setattr(notifications, "check_user_messages", AsyncMock())
+        monkeypatch.setattr(notifications, "check_user_vertretungsplan", plan)
+        previous = AsyncMock(return_value=(1, {}))
+        current = AsyncMock(return_value=(2, {}))
+        try:
+            await notifications.run_message_notification_cycle(
+                None, scheduler=state, get_dsb_plan=previous if initial_dsb else None,
+                now=slot,
+            )
+            slot = 2
+            await notifications.run_message_notification_cycle(
+                None, scheduler=state, get_dsb_plan=current, now=slot,
+            )
+            release.set()
+            await asyncio.wait_for(state.pending["slow"], 2)
+            expected = [(1, {})] if initial_dsb else []
+            assert observed == [*expected, (2, {}), (2, {})]
+            assert previous.await_count == int(initial_dsb)
+            current.assert_awaited_once_with("school")
+        finally:
+            await state.close()
+
+    asyncio.run(scenario())
+
+
+def test_device_less_polls_skip_native_apps_missing_from_manifest(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    async def scenario():
+        events = notifications.mcp_events
+        monkeypatch.setattr(events, "poll_allowed", AsyncMock(return_value=True))
+        user = {"user_id": "synthetic", "enabled": True, "vertretungsplan_enabled": True,
+                "mcp_events": {events.MESSAGE, events.TIMETABLE}}
+        portal = SimpleNamespace(
+            get_apps=Mock(return_value={"success": True, "data": {"entrys": [{"link": "stundenplan.php"}]}}),
+            nachrichten_get_headers=Mock(), vertretungsplan_get_plan=Mock(),
+        )
+        monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
+        monkeypatch.setattr(notifications, "get_push_subscriptions", AsyncMock(return_value=[]))
+        for category in ("message", "vertretungsplan"):
+            monkeypatch.setattr(notifications, f"get_{category}_notification_state", AsyncMock(return_value={}))
+            monkeypatch.setattr(notifications, f"save_{category}_notification_state", AsyncMock())
+        now = datetime(2026, 8, 28, 10, tzinfo=ZoneInfo("Europe/Berlin"))
+        for poll in (notifications.check_user_messages, notifications.check_user_vertretungsplan):
+            assert not await poll(user, AsyncMock(return_value=portal), now=now)
+        assert portal.get_apps.call_count == 2
+        portal.nachrichten_get_headers.assert_not_called()
+        portal.vertretungsplan_get_plan.assert_not_called()
+
+    asyncio.run(scenario())

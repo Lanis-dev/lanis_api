@@ -133,12 +133,28 @@ RESTRICTED_SCOPES = [
 ]
 # Clients request the complete capability ceiling; the person chooses the grant.
 DEFAULT_SCOPES = " ".join(SCOPES)
+# External delivery requires an explicit request and custom owner consent.
+ALL_SCOPES = {
+    **SCOPES,
+    "events:subscribe": {
+        "title": "Ereignisse an externe Dienste senden",
+        "description": "Der Agent darf IDs und Zeitpunkte neuer Nachrichten und Vertretungen fortlaufend an von ihm gewählte Webhooks senden. Keine Nachrichtentexte oder Pläne.",
+        "group": "Sensible Daten",
+        "sensitive": True,
+    },
+}
+
+
+def advertised_scopes():
+    from .mcp_events import enabled
+
+    return ALL_SCOPES if enabled() else SCOPES
 
 
 def access_presets(requested):
     return {
         "restricted": [s for s in RESTRICTED_SCOPES if s in requested],
-        "full": list(requested) if set(SCOPES).issubset(requested) else None,
+        "full": list(SCOPES) if set(SCOPES).issubset(requested) else None,
     }
 
 
@@ -243,7 +259,7 @@ async def resource_metadata():
     return {
         "resource": api_url() + "/mcp",
         "authorization_servers": [api_url()],
-        "scopes_supported": list(SCOPES),
+        "scopes_supported": list(advertised_scopes()),
         "bearer_methods_supported": ["header"],
     }
 
@@ -261,7 +277,7 @@ async def authorization_metadata():
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": list(SCOPES),
+        "scopes_supported": list(advertised_scopes()),
     }
 
 
@@ -359,7 +375,7 @@ async def authorize(
             "invalid_request", "A bounded, nonempty state value is required."
         )
     scopes = list(dict.fromkeys(scope.split()))
-    if not scopes or set(scopes) - SCOPES.keys():
+    if not scopes or set(scopes) - advertised_scopes().keys():
         return oauth_error("invalid_scope", "Request one or more advertised scopes.")
     if resource and resource != api_url() + "/mcp":
         return oauth_error(
@@ -447,7 +463,7 @@ async def authorization_details(request_id: str, auth: Annotated[Any, Depends(ow
             "client_name": client_name,
             "client_id": data["client_id"],
             "redirect_origin": urlsplit(data["redirect_uri"]).netloc,
-            "scopes": [{"id": s, **SCOPES[s]} for s in data["scopes"]],
+            "scopes": [{"id": s, **ALL_SCOPES[s]} for s in data["scopes"]],
             "username": auth.username,
             "school_id": auth.school_id,
             "verified": verified,
@@ -460,7 +476,7 @@ async def authorization_details(request_id: str, auth: Annotated[Any, Depends(ow
 class Decision(BaseModel):
     approve: bool
     mode: Literal["restricted", "full", "custom"] = "custom"
-    scopes: list[str] = Field(default_factory=list, max_length=20)
+    scopes: list[str] = Field(default_factory=list, max_length=len(ALL_SCOPES))
     name: str = Field(default="", max_length=100)
 
 
@@ -500,8 +516,11 @@ async def decide(request_id: str, body: Decision, auth: Annotated[Any, Depends(o
                 "client_id": data["client_id"],
                 "redirect_origin": urlsplit(data["redirect_uri"]).netloc,
                 "scopes": scopes,
-                "requested_scopes": data["scopes"],
+                # Older Full Access editors copy this entire list into scopes.
+                "requested_scopes": [s for s in data["scopes"] if s != "events:subscribe"],
             }
+            if "events:subscribe" in data["scopes"]:
+                grant["events_requested"] = True
             await db.execute(
                 "INSERT INTO agent_grants(id,user_id,data,created) VALUES(?,?,?,?)",
                 (grant_id, auth.user_id, json.dumps(grant), time.time()),
@@ -579,80 +598,96 @@ async def token(request: Request):
             "unsupported_grant_type", "Use authorization_code or refresh_token."
         )
     raw = str(form.get("code" if kind == "code" else "refresh_token", ""))
+    token_id = store.digest(raw)
+    # SQLite serializes token consumption. Only replay revokes a grant and
+    # must drain its callbacks. A receiver may refresh before acknowledging.
     async with store.database(True) as db:
         row = await store.one(
             db,
             "SELECT t.* FROM agent_tokens t JOIN agent_grants g ON g.id=t.grant_id WHERE t.id=? AND t.kind=? AND g.revoked=0",
-            (store.digest(raw), kind),
+            (token_id, kind),
         )
         if not row or row["client_id"] != form.get("client_id"):
             return oauth_error(
                 "invalid_grant",
                 "Invalid token or client. Reconnect LANIS from your agent.",
             )
-        if row["used"]:
-            await db.execute(
-                "UPDATE agent_grants SET revoked=1 WHERE id=?", (row["grant_id"],)
-            )
-            return oauth_error(
-                "invalid_grant", "Token replay detected. Reconnect LANIS."
-            )
-        if row["expires"] <= time.time() or not await active_account(
-            db, row["user_id"]
+        if not row["used"]:
+            return await _exchange_unused_token(db, row, kind, form, client_id)
+
+        # Deny new use in the transaction that detects replay, even if the
+        # request is cancelled while waiting for an existing callback to drain.
+        await db.execute("UPDATE agent_grants SET revoked=1 WHERE id=?", (row["grant_id"],))
+    async with store.grant_lock(row["grant_id"]):
+        return oauth_error("invalid_grant", "Token replay detected. Reconnect LANIS.")
+
+
+async def _exchange_unused_token(db, row, kind, form, client_id):
+    if row["expires"] <= time.time() or not await active_account(
+        db, row["user_id"]
+    ):
+        return oauth_error(
+            "invalid_grant",
+            "Authorization expired. Sign in to LANIS and reconnect.",
+        )
+    data = json.loads(row["data"])
+    if form.get("resource") and form["resource"] != api_url() + "/mcp":
+        return oauth_error("invalid_target", "Use the LANIS MCP resource.")
+    if kind == "code":
+        verifier = str(form.get("code_verifier", ""))
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
+        if (
+            not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier)
+            or not secrets.compare_digest(challenge, data["challenge"])
+            or form.get("redirect_uri") != data["redirect_uri"]
         ):
             return oauth_error(
                 "invalid_grant",
-                "Authorization expired. Sign in to LANIS and reconnect.",
+                "The verifier or redirect URI does not match this authorization.",
             )
-        data = json.loads(row["data"])
-        if form.get("resource") and form["resource"] != api_url() + "/mcp":
-            return oauth_error("invalid_target", "Use the LANIS MCP resource.")
-        if kind == "code":
-            verifier = str(form.get("code_verifier", ""))
-            challenge = (
-                base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
-                .decode()
-                .rstrip("=")
-            )
-            if (
-                not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier)
-                or not secrets.compare_digest(challenge, data["challenge"])
-                or form.get("redirect_uri") != data["redirect_uri"]
-            ):
-                return oauth_error(
-                    "invalid_grant",
-                    "The verifier or redirect URI does not match this authorization.",
-                )
-        # Only proof of a valid code/refresh token may charge this shared
-        # client bucket. Invalid callers are limited by their source IP above.
-        if not await store.rate_limit(
-            "token-client:" + store.digest(client_id), 120, 60, db=db
-        ):
-            return oauth_error(
-                "slow_down",
-                "Too many token requests for this client. Retry in one minute.",
-                429,
-            )
-        # The user's current grant is authoritative. Ignore a client-resubmitted
-        # scope ceiling and report the actual issued scope without elevating it.
-        await db.execute("UPDATE agent_tokens SET used=1 WHERE id=?", (row["id"],))
-        return await issue_tokens(db, row)
+    # Only proof of a valid code/refresh token may charge this shared
+    # client bucket. Invalid callers are limited by their source IP above.
+    if not await store.rate_limit(
+        "token-client:" + store.digest(client_id), 120, 60, db=db
+    ):
+        return oauth_error(
+            "slow_down",
+            "Too many token requests for this client. Retry in one minute.",
+            429,
+        )
+    # The user's current grant is authoritative. Ignore a client-resubmitted
+    # scope ceiling and report the actual issued scope without elevating it.
+    await db.execute("UPDATE agent_tokens SET used=1 WHERE id=?", (row["id"],))
+    return await issue_tokens(db, row)
 
 
 @router.post("/oauth/revoke")
 async def revoke_token(request: Request):
     form = await request.form()
-    async with store.database(True) as db:
+    token_id = store.digest(str(form.get("token", "")))
+    client_id = str(form.get("client_id", ""))
+    async with store.database() as db:
         row = await store.one(
-            db,
-            "SELECT grant_id FROM agent_tokens WHERE id=? AND client_id=?",
-            (store.digest(str(form.get("token", ""))), str(form.get("client_id", ""))),
+            db, "SELECT grant_id FROM agent_tokens WHERE id=? AND client_id=?",
+            (token_id, client_id),
         )
-        if row:
+    if row:
+        async with store.grant_lock(row["grant_id"]), store.database(True) as db:
             await db.execute(
                 "UPDATE agent_grants SET revoked=1 WHERE id=?", (row["grant_id"],)
             )
     return JSONResponse({}, headers=HEADERS)
+
+
+def requested_scopes(grant):
+    ceiling = grant.get("requested_scopes", grant["scopes"])
+    if grant.get("events_requested"):
+        return [*ceiling, "events:subscribe"]
+    return ceiling
 
 
 @router.get("/agents")
@@ -660,13 +695,19 @@ async def list_agents(auth: Annotated[Any, Depends(owner)]):
     from .demo.agents import is_demo_user
     from .hosted_agents import channels
 
+    connections = await store.connections(auth.user_id)
+    for connection in connections:
+        if connection.get("events_requested"):
+            connection["requested_scopes"] = requested_scopes(connection)
+            del connection["events_requested"]
+
     return JSONResponse(
         {
             "channels": {"signal": False, "whatsapp": False}
             if is_demo_user(auth.user_id)
             else channels(),
-            "connections": await store.connections(auth.user_id),
-            "scopes": SCOPES,
+            "connections": connections,
+            "scopes": advertised_scopes(),
             "mcp_url": api_url() + "/mcp",
             "presets": access_presets(list(SCOPES)),
         },
@@ -677,14 +718,16 @@ async def list_agents(auth: Annotated[Any, Depends(owner)]):
 class ConnectionUpdate(BaseModel):
     mode: Literal["restricted", "full", "custom"] = "custom"
     name: str = Field(min_length=1, max_length=100)
-    scopes: list[str] = Field(max_length=20)
+    scopes: list[str] = Field(max_length=len(ALL_SCOPES))
 
 
 @router.patch("/agents/{grant_id}")
 async def update_agent(
     grant_id: str, body: ConnectionUpdate, auth: Annotated[Any, Depends(owner)]
 ):
-    async with store.database(True) as db:
+    from .mcp_events import remove_unpermitted_subscriptions
+
+    async with store.grant_lock(grant_id), store.database(True) as db:
         row = await store.one(
             db,
             "SELECT data FROM agent_grants WHERE id=? AND user_id=? AND revoked=0",
@@ -693,7 +736,7 @@ async def update_agent(
         if not row:
             raise HTTPException(404, "Connection not found.")
         data = json.loads(row["data"])
-        ceiling = data.get("requested_scopes", data["scopes"])
+        ceiling = requested_scopes(data)
         scopes = list(dict.fromkeys(body.scopes))
         if body.mode != "custom":
             scopes = access_presets(ceiling)[body.mode]
@@ -713,12 +756,13 @@ async def update_agent(
         await db.execute(
             "UPDATE agent_grants SET data=? WHERE id=?", (json.dumps(data), grant_id)
         )
+        await remove_unpermitted_subscriptions(db, grant_id, scopes)
     return {"success": True}
 
 
 @router.delete("/agents/{grant_id}")
 async def disconnect(grant_id: str, auth: Annotated[Any, Depends(owner)]):
-    async with store.database(True) as db:
+    async with store.grant_lock(grant_id), store.database(True) as db:
         await db.execute(
             "UPDATE agent_grants SET revoked=1 WHERE id=? AND user_id=?",
             (grant_id, auth.user_id),
@@ -755,4 +799,4 @@ async def authenticate(raw):
         and not await auth_db.get_refresh_token_by_user_id(row["user_id"])
     ):
         return None
-    return dict(id=row["id"], user_id=row["user_id"], **json.loads(row["data"]))
+    return dict(id=row["id"], user_id=row["user_id"], session_epoch=row["session_epoch"], **json.loads(row["data"]))

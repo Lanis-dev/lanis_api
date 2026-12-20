@@ -293,6 +293,104 @@ Push-service acceptance is not a device delivery receipt. Messages are retained 
 
 Polling remains subject to each account's active time window, interval, unread-message status, class scope and live login session. A newly enabled category first records a baseline. A successful test push does not test these automatic polling conditions. Real push delivery and deployment configuration must be checked separately; regression tests use temporary databases and an isolated simulated push service.
 
+## MCP Events
+
+The authenticated Streamable HTTP endpoint at `/mcp` can advertise MCP Events
+when the API starts with `LANIS_MCP_EVENTS_ENABLED=1`. Clients must explicitly
+request `events:subscribe` and the owner must approve it under custom permissions.
+This allows ongoing delivery to external URLs chosen by that client. Existing
+connections must reconnect to request it. Neither preset includes it.
+Each event also requires the corresponding read scope below.
+
+| Event | OAuth scope | Trigger and payload |
+| --- | --- | --- |
+| `message.received` | `messages:read` | New unread conversation activity. The payload contains `conversation_id`, which is also an optional subscription filter. |
+| `timetable.substitution_added` | `timetable:read` | A substitution entry appears for the user's own class in the native or DSBmobile feed. The payload contains an opaque `change_id`. |
+
+Enable the corresponding category under **Settings → Benachrichtigungen** and
+keep a valid LANIS login. MCP subscriptions can drive those existing polls
+without a registered push device. Poll cadence and feed availability still
+apply. For timetable events, use the own-class setting. Each subscription
+baselines silently on its first successful poll for each feed.
+
+DSBmobile polling uses the latest available plan. If a device registers
+during an active account poll, its check runs after that poll finishes.
+A delay past the five-minute slot or the end of the polling window can
+miss a substitution visible only during that slot. LANIS does not archive
+previous plans for replay.
+
+After a message event, use `lanis_messages` for current headers. MCP-only
+polls preserve previously opened conversation bodies. Without
+`messages:mark-read`, `lanis_message` can only return cached content, which
+may predate the event, or `MESSAGE_NOT_CACHED`.
+
+Without a push device, each due native message or substitution fetch first
+checks the live school app manifest. Each delivery attempt independently
+checks module access using the same rules as the matching MCP read tool.
+This adds a portal request per native MCP-only fetch and per delivery
+attempt. A removed module drops the queued event. If the manifest cannot be
+verified, the worker retries within the existing attempt limit.
+
+LANIS stores subscriptions and pending deliveries in its auth database and
+encrypts callback URLs and signing keys with the existing credential key.
+Logging out of the last active LANIS session cancels subscriptions and queued
+deliveries. Logging out of one of several active sessions preserves them.
+Subscriptions expire within 24 hours unless refreshed. Webhooks use public
+HTTPS on port 443 and Standard Webhooks signatures. Events use
+`cursor: null`. Receivers should deduplicate on `eventId`, since an interrupted
+delivery may be retried after the callback accepted it. Retries are bounded
+and there is no replay. Repeated worker interruptions can exhaust the retry
+budget before the receiver gets the event. Run one API process, including
+during rollouts and rollbacks, so grant revocation and active deliveries
+share the same lock. A callback can briefly delay revocation or permission
+changes for its grant. Each subscription retains up to 256 pending events.
+When full, later polls reconsider changes still visible once space opens.
+Transient changes during that interval may be missed.
+
+When rotating a signing secret, accept both keys during verification and
+until requests signed with the old key have drained. A successful challenge
+can precede the refresh commit. LANIS signs with both keys for five minutes
+after rotation. A 401 or 403 during a pending refresh gets a bounded retry.
+
+Before rolling back to a build without MCP logout cleanup, stop all API
+processes. Older builds cannot display pending OAuth consent requests that
+include `events:subscribe`. Allow ten minutes for those requests to expire
+before starting the older build, or remove only those requests from the
+auth database while stopped. Clients must restart consent without the Events
+scope. Other pending requests can remain.
+
+```sql
+DELETE FROM agent_requests
+WHERE EXISTS (
+    SELECT 1 FROM json_each(agent_requests.data, '$.scopes')
+    WHERE value = 'events:subscribe'
+);
+```
+
+This build stores Events requests separately from the permission list that
+older Full Access presets copy. If rolling back from an earlier preview
+that included Events in that list, revoke those connections while stopped
+before running the older build or re-enabling Events. Their owners must
+reconnect and explicitly approve Events again. This also covers a rollback
+where the older editor may already have granted Events.
+
+```sql
+UPDATE agent_grants SET revoked = 1
+WHERE EXISTS (
+    SELECT 1 FROM json_each(agent_grants.data, '$.requested_scopes')
+    WHERE value = 'events:subscribe'
+);
+```
+
+Also delete the rows in `mcp_event_subscriptions` from the auth database. Its cleanup trigger removes checkpoints and queued deliveries.
+Verify all three tables are empty before restarting. If already rolled back,
+perform this cleanup before re-enabling Events. Users must subscribe again.
+
+Disabling a notification category stops new events and resets its baseline. To
+cancel queued deliveries, unsubscribe, remove the event's OAuth permission,
+or revoke the grant. Turning off MCP Events pauses delivery. Unexpired jobs
+can resume when it is re-enabled.
+
 ## WhatsApp assistant
 
 WhatsApp is now managed in **Settings → Agents**, alongside Signal. Both channels

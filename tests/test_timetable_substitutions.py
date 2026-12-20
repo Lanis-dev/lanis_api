@@ -321,6 +321,9 @@ def test_school_cache_reuse_isolation_refresh_expiry_and_failure(monkeypatch):
             api_module.get_school_dsb_plan(auth=b),
         )
         assert first == second
+        # A poll holds this lock while fetching a replacement plan.
+        async with api_module._school_dsb_lock:
+            assert await asyncio.wait_for(api_module.get_school_dsb_plan(auth=b), 1) == first
         assert client.calls == 1
         assert not (await api_module.get_school_dsb_plan(auth=other))["success"]
         assert client.calls == 1

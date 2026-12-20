@@ -343,6 +343,7 @@ async def initialize() -> None:
         await db.execute("DELETE FROM analytics_diagnostics WHERE expires_at <= ?", (int(time.time()),))
         from .agent_store import SCHEMA
         await db.executescript(SCHEMA)
+        from .mcp_events import SCHEMA as MCP_EVENTS_SCHEMA
         from .hosted_store import SCHEMA as HOSTED_SCHEMA
         await db.executescript(HOSTED_SCHEMA)
         await db.execute(
@@ -490,6 +491,10 @@ async def initialize() -> None:
                 await db.execute(
                     f"ALTER TABLE notification_preferences ADD COLUMN {column} {definition}"
                 )
+        async with db.execute("PRAGMA table_info(agent_grants)") as cursor:
+            if "session_epoch" not in {row[1] for row in await cursor.fetchall()}:
+                await db.execute("ALTER TABLE agent_grants ADD COLUMN session_epoch INTEGER NOT NULL DEFAULT 0")
+        await db.executescript(MCP_EVENTS_SCHEMA)
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS custom_lessons (
@@ -1476,6 +1481,7 @@ async def delete_refresh_token_by_session_id(session_id: str) -> None:
                     has_active_session = await cursor.fetchone()
                 if has_active_session is None:
                     final_user_id = user_id
+                    await db.execute("DELETE FROM mcp_event_subscriptions WHERE user_id=?", (user_id,))
                     await db.execute(
                         "DELETE FROM whatsapp_links WHERE user_id = ?", (user_id,)
                     )
@@ -2000,6 +2006,23 @@ async def save_notification_preferences(
                     int(bool(values["show_preview"])),
                 ),
             )
+            # The subscription creation time is also its earliest eligible observation.
+            # Advance it after a pause so an old in-flight poll cannot seed the baseline.
+            if values["enabled"]:
+                from . import mcp_events
+
+                resumed = []
+                if values["messages_enabled"] and not (was_enabled and previous_messages_enabled):
+                    resumed.append(mcp_events.MESSAGE)
+                if (values["vertretungsplan_enabled"] and values["vertretungsplan_class_mode"] == "own"
+                        and not (was_enabled and previous_vertretungsplan_enabled
+                                 and previous_vertretungsplan_scope[0] == "own")):
+                    resumed.append(mcp_events.TIMETABLE)
+                if resumed:
+                    await db.executemany(
+                        "UPDATE mcp_event_subscriptions SET created=? WHERE user_id=? AND name=?",
+                        [(time.time(), user_id, name) for name in resumed],
+                    )
             if values["enabled"] and not was_enabled:
                 await db.execute(
                     "DELETE FROM message_notification_state WHERE user_id = ?",
@@ -2378,10 +2401,27 @@ async def get_enabled_notification_users() -> List[Dict[str, Any]]:
             (datetime.utcnow(),),
         ) as cursor:
             rows = await cursor.fetchall()
-    return [
-        {"user_id": row["user_id"], **_notification_preferences_from_row(row)}
-        for row in rows
-    ]
+        users = {
+            row["user_id"]: {"user_id": row["user_id"], **_notification_preferences_from_row(row)}
+            for row in rows
+        }
+        from . import mcp_events
+
+        if users and mcp_events.enabled():
+            # One lookup per cycle. The outbox transaction rechecks eligibility.
+            try:
+                async with db.execute(
+                    """SELECT DISTINCT s.user_id, s.name, EXISTS (
+                           SELECT 1 FROM push_subscriptions p WHERE p.user_id=s.user_id
+                       ) FROM mcp_event_subscriptions s WHERE s.expires>?""", (time.time(),)
+                ) as cursor:
+                    async for user_id, name, has_push in cursor:
+                        if user_id in users:
+                            users[user_id].setdefault("mcp_events", set()).add(name)
+                            users[user_id]["mcp_only"] = not has_push
+            except aiosqlite.Error:
+                logger.error("MCP subscriber lookup failed, continuing push notifications")
+    return list(users.values())
 
 
 async def _canonicalize_push_endpoints(
