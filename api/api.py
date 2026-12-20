@@ -2294,16 +2294,7 @@ async def _load_vertretungsplan_options(auth: AuthSession) -> Dict[str, object]:
                 auth.user_id, "/benutzer", profile_result, is_long_term=True
             )
 
-    plan_params = _make_param_key({"include_raw": False})
-    plan_result = await sessions.get_cached(
-        auth.user_id, "/vertretungsplan", plan_params
-    )
-    if plan_result is None:
-        plan_result = await run_in_threadpool(auth.client.vertretungsplan_get_plan, False)
-        if plan_result.get("success"):
-            await sessions.set_cache(
-                auth.user_id, "/vertretungsplan", plan_result, plan_params
-            )
+    plan_result = await get_vertretungsplan(auth=auth)
     if not plan_result.get("success"):
         return {
             "success": False,
@@ -2403,6 +2394,12 @@ async def _get_cached_school_dsb_plan(
     owner = f"dsb-school:{school_id}"
     # Configuration changes must not reuse another DSB account's cached plan.
     params = hashlib.sha256(json.dumps(credentials).encode()).hexdigest()
+    # Serve valid hits during a poll. Recheck misses under the lock so
+    # concurrent readers share the first completed upstream fetch.
+    if not refresh:
+        cached = await sessions.get_cached(owner, "/dsb/school-plan", params)
+        if cached is not None:
+            return time.time(), cached
     async with _school_dsb_lock:
         cached = (
             None

@@ -1761,7 +1761,8 @@ def test_no_devices_clear_native_and_dsb_retries_before_early_return(monkeypatch
         "entries": {"native": "old"}, "checked_at": now.isoformat(), "dsb": {"entries": {"dsb": "old"}},
     })
 
-def test_native_read_cannot_refill_invalidated_plan(monkeypatch):
+@pytest.mark.parametrize("via_options", [False, True])
+def test_native_read_cannot_refill_invalidated_plan(monkeypatch, via_options):
     from api import api
 
     async def scenario():
@@ -1777,7 +1778,12 @@ def test_native_read_cannot_refill_invalidated_plan(monkeypatch):
             return {"success": True, "plan": plan}
 
         monkeypatch.setattr(api, "run_in_threadpool", fetch)
-        for expected in ("old", "new", "new"):
+        if via_options:
+            await cache.set_cache(auth.user_id, "/benutzer", {"success": True, "data": {"klasse": "7A"}})
+            assert (await api.get_vertretungsplan_notification_options(auth=auth))["success"]
+        else:
+            assert (await api.get_vertretungsplan(auth=auth))["plan"] == "old"
+        for expected in ("new", "new"):
             assert (await api.get_vertretungsplan(auth=auth))["plan"] == expected
 
     asyncio.run(scenario())
