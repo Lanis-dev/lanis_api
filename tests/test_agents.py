@@ -2982,9 +2982,18 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                     "INSERT INTO mcp_event_outbox (subscription_id,event_id,payload,due) VALUES (?,?,?,0)",
                     (plan["id"], "pending-plan-event", "{}"),
                 )
-            for scopes in (["messages:read"], ["messages:read", "timetable:read"]):
-                update = await c.patch(grant_route, headers=HEAD, json={"name": "Agent", "scopes": scopes})
-                assert update.status_code == 200
+            async def edit_during_verify(url, body, headers, *, verification):
+                assert verification
+                for scopes in (["messages:read"], ["messages:read", "timetable:read"]):
+                    update = await c.patch(grant_route, headers=HEAD, json={"name": "Agent", "scopes": scopes})
+                    assert update.status_code == 200
+                return 200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()
+
+            with monkeypatch.context() as pending:
+                pending.setattr(event_webhooks, "post", edit_during_verify)
+                rotate = params(mcp_events.TIMETABLE, signing_secret=replacement)
+                response = (await rpc("events/subscribe", rotate)).json()
+                assert response["error"]["code"] == -32001
             async with store.database() as db:
                 assert await store.one(
                     db, "SELECT id FROM mcp_event_subscriptions WHERE id=?", (plan["id"],)
@@ -3278,6 +3287,7 @@ def test_unchanged_native_push_poll_keeps_cache_without_mcp_subscription(environ
 @pytest.mark.parametrize("status", [401, 410])
 @pytest.mark.parametrize("last_attempt", [False, True])
 def test_mcp_retries_event_after_callback_rotation(environment, monkeypatch, status, last_attempt):
+    import hmac
     import json
 
     from api import event_webhooks, mcp_events
@@ -3300,7 +3310,12 @@ def test_mcp_retries_event_after_callback_rotation(environment, monkeypatch, sta
                 delivery["secret"] = "whsec_" + base64.b64encode(b"b" * 32).decode()
                 await mcp_events.change_subscription(grant, "events/subscribe", params)
                 return status, b""
-            assert len(headers["webhook-signature"].split()) == 2
+            signed = f"{headers['webhook-id']}.{headers['webhook-timestamp']}.".encode() + body
+            expected = [
+                "v1," + base64.b64encode(hmac.digest(key, signed, "sha256")).decode()
+                for key in (b"a" * 32, b"b" * 32)
+            ]
+            assert sorted(headers["webhook-signature"].split()) == sorted(expected)
             if last_attempt:
                 # A second rotation cannot keep extending the retry budget.
                 delivery["secret"] = "whsec_" + base64.b64encode(b"c" * 32).decode()

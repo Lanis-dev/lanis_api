@@ -278,14 +278,20 @@ async def change_subscription(grant, method, params):
         if cancelled.is_set():
             raise RPCError(-32000, "Subscription cancelled")
         expires = now + ttl / 1000
-        if not await store.one(
+        row = await store.one(
             db,
-            """SELECT 1 FROM refresh_tokens r JOIN agent_grants g ON g.user_id=r.user_id
-               WHERE r.user_id=? AND g.id=? AND g.session_epoch=? AND r.expires_at>? LIMIT 1""",
+            """SELECT g.data FROM refresh_tokens r JOIN agent_grants g ON g.user_id=r.user_id
+               WHERE r.user_id=? AND g.id=? AND g.revoked=0 AND g.session_epoch=?
+                 AND r.expires_at>? LIMIT 1""",
             (user_id, grant_id, grant["session_epoch"], datetime.now(timezone.utc).replace(tzinfo=None)),
-        ):
+        )
+        if not row:
             raise RPCError(-32001, "Connection revoked")
-        if not await grant_allows(db, user_id, grant_id, name):
+        current = json.loads(row["data"])
+        # Restoring a removed scope must not revive an earlier verification.
+        if current.get("revision") != grant.get("revision"):
+            raise RPCError(-32001, "Connection changed")
+        if EVENTS[name][0] not in current["scopes"]:
             raise RPCError(-32001, "Event permission required")
         await prune(db, now)
         existing = await store.one(
