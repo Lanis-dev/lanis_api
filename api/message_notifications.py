@@ -17,6 +17,7 @@ import time as wall_time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, time, timedelta
+from functools import partial
 from html import unescape
 from typing import Any, Awaitable, Callable, Dict, List, Tuple
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -718,6 +719,12 @@ async def check_user_messages(
     try:
         session_data = await get_client(user_id)
         client = getattr(session_data, "client", session_data)
+        if not subscriptions:
+            from .agent_mcp import TOOL_MODULES, native_modules
+
+            if TOOL_MODULES["lanis_messages"] not in await native_modules(user_id, client):
+                await _record_poll_attempt(user_id, previous_state, local_now, mcp_only=True)
+                return False
         started_at, result = await run_in_threadpool(_observe_fetch, client.nachrichten_get_headers, "All", 0)
         result = await overlay_headers(user_id, result)
     except Exception as error:
@@ -1007,7 +1014,12 @@ async def check_user_vertretungsplan(
         session_data = await get_client(user_id)
         client = getattr(session_data, "client", session_data)
         if native_checked_at is not None:
-            native_started_at, plan_result = await run_in_threadpool(_observe_fetch, client.vertretungsplan_get_plan, False)
+            from .agent_mcp import TOOL_MODULES, native_modules
+
+            if subscriptions or TOOL_MODULES["lanis_substitutions"] in await native_modules(user_id, client):
+                native_started_at, plan_result = await run_in_threadpool(
+                    _observe_fetch, client.vertretungsplan_get_plan, False
+                )
     except Exception as error:
         logger.warning("Vertretungsplan notification poll failed for %s: %s", user_id, error)
     if plan_result and not plan_result.get("success"):
@@ -1123,6 +1135,7 @@ class _PollState:
         self.event_slots = asyncio.Semaphore(max(1, MAX_CONCURRENT_USER_POLLS // 2))
         self.pending: dict[str, asyncio.Task] = {}
         self.running: set[str] = set()
+        self.followup: dict[str, Callable[[], Awaitable[None]]] = {}
         self.dsb_slot: datetime | None = None
         self.dsb_plans: dict[str, asyncio.Future[DsbPlanObservation]] = {}
 
@@ -1165,14 +1178,9 @@ async def run_message_notification_cycle(
         user_id = str(user.get("user_id") or "")
         if not user_id:
             return
-        if not user.get("mcp_only") and (pending := state.pending.get(user_id)):
-            # Promote queued work immediately. Drain an active check before
-            # applying this tick's push snapshot and DSB loader for the user.
-            if user_id not in state.running:
-                pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
         async with (state.event_slots if user.get("mcp_only") else nullcontext()), state.slots:
-            state.running.add(user_id)
+            if user.get("mcp_only"):
+                state.running.add(user_id)
             try:
                 # Keep polling inside the account deletion barrier. The user list is a
                 # snapshot, so re-check the persisted account after acquiring
@@ -1206,18 +1214,37 @@ async def run_message_notification_cycle(
                 raise
             except Exception as error:
                 logger.warning("Message notification poll crashed: %s", error)
-            finally:
-                state.running.discard(user_id)
+
+    async def background(user):
+        uid = user["user_id"]
+        try:
+            await check_with_limit(user)
+            # Drain one coalesced push request at a time without joining the
+            # old MCP poll to the scheduler's foreground gather.
+            while followup := state.followup.pop(uid, None):
+                await followup()
+        finally:
+            state.running.discard(uid)
+            state.followup.pop(uid, None)
+            state.pending.pop(uid, None)
 
     foreground = []
     for user in users:
         user_id = user["user_id"]
-        if scheduler and user.get("mcp_only"):
-            if user_id in state.pending:
+        if pending := state.pending.get(user_id):
+            if user.get("mcp_only"):
                 continue
-            task = asyncio.create_task(check_with_limit(user))
-            state.pending[user_id] = task
-            task.add_done_callback(lambda _, uid=user_id: state.pending.pop(uid))
+            if user_id in state.running:
+                # A non-DSB tick must not overwrite an outstanding DSB request.
+                if get_dsb_plan or user_id not in state.followup:
+                    state.followup[user_id] = partial(check_with_limit, user)
+                continue
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            # Cancellation before the coroutine starts skips its finally.
+            state.pending.pop(user_id, None)
+        if scheduler and user.get("mcp_only"):
+            state.pending[user_id] = asyncio.create_task(background(user))
         else:
             foreground.append(check_with_limit(user))
     await asyncio.gather(*foreground, return_exceptions=True)

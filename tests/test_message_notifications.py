@@ -1714,6 +1714,9 @@ def test_mcp_poll_invalidates_cached_reads_before_recording(monkeypatch, with_de
             recorded.append(source)
 
         portal = SimpleNamespace(
+            get_apps=lambda: {"success": True, "data": {"entrys": [
+                {"link": "nachrichten.php"}, {"link": "vertretungsplan.php"}
+            ]}},
             nachrichten_get_headers=lambda *_: {"success": True, "conversations": [
                 {"id": "new", "unread": True, "last_message_id": "1"}]},
             vertretungsplan_get_plan=lambda *_: {"success": True, "days": [{"substitutions": [
@@ -1845,7 +1848,7 @@ def test_new_push_device_gets_current_dsb_slot_after_mcp_poll(monkeypatch, queue
                 started.set()
                 await release.wait()
             elif user["user_id"] == "bob":
-                release.set()
+                observed.append("bob")
 
         async def plan(user, _client, *, get_dsb_plan, **kwargs):
             if user["user_id"] == "alice":
@@ -1866,8 +1869,16 @@ def test_new_push_device_gets_current_dsb_slot_after_mcp_poll(monkeypatch, queue
             await asyncio.wait_for(notifications.run_message_notification_cycle(
                 None, scheduler=state, get_dsb_plan=AsyncMock(return_value=fresh),
             ), 2)
-            assert observed == ([fresh] if queued else [None, fresh])
-            assert not state.pending and not state.running
+            if queued:
+                assert fresh in observed and "bob" in observed
+                assert not started.is_set()
+            else:
+                await asyncio.wait_for(notifications.run_message_notification_cycle(None, scheduler=state), 2)
+                assert observed == ["bob", "bob"]
+                release.set()
+                await asyncio.wait_for(state.pending["alice"], 2)
+                assert observed == ["bob", "bob", None, fresh]
+            assert not state.pending and not state.running and not state.followup
         finally:
             await state.close()
 
@@ -1905,5 +1916,31 @@ def test_delayed_mcp_poll_shares_only_current_dsb_slot(monkeypatch):
             assert load.await_count == 2
         finally:
             await state.close()
+
+    asyncio.run(scenario())
+
+
+def test_device_less_polls_skip_native_apps_missing_from_manifest(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    async def scenario():
+        events = notifications.mcp_events
+        user = {"user_id": "synthetic", "enabled": True, "vertretungsplan_enabled": True,
+                "mcp_events": {events.MESSAGE, events.TIMETABLE}}
+        portal = SimpleNamespace(
+            get_apps=Mock(return_value={"success": True, "data": {"entrys": [{"link": "stundenplan.php"}]}}),
+            nachrichten_get_headers=Mock(), vertretungsplan_get_plan=Mock(),
+        )
+        monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
+        monkeypatch.setattr(notifications, "get_push_subscriptions", AsyncMock(return_value=[]))
+        for category in ("message", "vertretungsplan"):
+            monkeypatch.setattr(notifications, f"get_{category}_notification_state", AsyncMock(return_value={}))
+            monkeypatch.setattr(notifications, f"save_{category}_notification_state", AsyncMock())
+        now = datetime(2026, 8, 28, 10, tzinfo=ZoneInfo("Europe/Berlin"))
+        for poll in (notifications.check_user_messages, notifications.check_user_vertretungsplan):
+            assert not await poll(user, AsyncMock(return_value=portal), now=now)
+        assert portal.get_apps.call_count == 2
+        portal.nachrichten_get_headers.assert_not_called()
+        portal.vertretungsplan_get_plan.assert_not_called()
 
     asyncio.run(scenario())

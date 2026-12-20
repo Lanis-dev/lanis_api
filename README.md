@@ -318,8 +318,10 @@ polls preserve previously opened conversation bodies. Without
 `messages:mark-read`, `lanis_message` can only return cached content, which
 may predate the event, or `MESSAGE_NOT_CACHED`.
 
-Each delivery attempt checks the live school app manifest using the same
-access rules as the matching MCP read tool. This adds a portal request per
+Without a push device, each due native message or substitution fetch first
+checks the live school app manifest. Each delivery attempt independently
+checks module access using the same rules as the matching MCP read tool.
+This adds a portal request per native MCP-only fetch and per delivery
 attempt. A removed module drops the queued event. If the manifest cannot be
 verified, the worker retries within the existing attempt limit.
 

@@ -209,17 +209,21 @@ def fetch_module_access(client):
     return {"success": True, "modules": [{"usage": sorted(methods)}]}
 
 
-async def account_modules(auth):
+async def native_modules(user_id, client):
     from fastapi.concurrency import run_in_threadpool
 
     # Do not authorize from the dashboard stale-while-revalidate cache.
-    result = await run_in_threadpool(fetch_module_access, auth.client)
+    result = await run_in_threadpool(fetch_module_access, client)
     if not result.get("success") and result.get("error_kind") == "authentication":
         from .api import sessions
 
-        await sessions.invalidate_schulportal_client(auth.user_id, auth.client)
+        await sessions.invalidate_schulportal_client(user_id, client)
         raise HTTPException(401)
-    methods = module_methods(result)
+    return module_methods(result)
+
+
+async def account_modules(auth):
+    methods = await native_modules(auth.user_id, auth.client)
     from .api import _school_dsb_credentials
 
     if _school_dsb_credentials(auth.school_id) is not None:

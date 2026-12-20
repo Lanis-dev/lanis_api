@@ -1975,6 +1975,7 @@ def test_module_access_is_per_account_and_refreshed(monkeypatch):
     async def scenario():
         alice_apps = [{"link": "stundenplan.php"}]
         alice = SimpleNamespace(
+            user_id="alice",
             school_id="test-school",
             client=SimpleNamespace(
                 BASE_START_URL="https://start.schulportal.hessen.de",
@@ -1982,6 +1983,7 @@ def test_module_access_is_per_account_and_refreshed(monkeypatch):
             ),
         )
         bob = SimpleNamespace(
+            user_id="bob",
             school_id="test-school",
             client=SimpleNamespace(
                 BASE_START_URL="https://start.schulportal.hessen.de",
@@ -2064,11 +2066,11 @@ def test_dsb_discovery_is_limited_to_configured_school(monkeypatch):
             get_apps=lambda: {"success": True, "data": {"entrys": []}}
         )
         assert await agent_mcp.account_modules(
-            SimpleNamespace(client=client, school_id="5201")
+            SimpleNamespace(client=client, user_id="synthetic", school_id="5201")
         ) == {"dsb_school_plan"}
         assert (
             await agent_mcp.account_modules(
-                SimpleNamespace(client=client, school_id="other")
+                SimpleNamespace(client=client, user_id="synthetic", school_id="other")
             )
             == set()
         )
@@ -2776,6 +2778,12 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             class Portal:
                 revision = 1
                 available = True
+
+                def get_apps(self):
+                    return {"success": True, "data": {"entrys": [
+                        {"link": "nachrichten.php"}, {"link": "vertretungsplan.php"}
+                    ]}}
+
                 periods = {"7B": 1, "8A": 1}
 
                 def nachrichten_get_headers(self, *_):
