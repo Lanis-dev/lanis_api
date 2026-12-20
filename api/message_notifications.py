@@ -659,6 +659,20 @@ async def send_test_push_notification(user_id: str) -> bool:
     return any(status == "delivered" for status in statuses.values())
 
 
+async def _invalidate_poll_cache(invalidate_cache, user_id, *endpoints):
+    """Leave MCP checkpoints untouched on failure so a later poll can retry."""
+    if invalidate_cache is None:
+        return True
+    success = True
+    for endpoint in endpoints:
+        try:
+            await invalidate_cache(user_id, endpoint)
+        except Exception as error:
+            logger.warning("Notification cache invalidation failed for %s (%s): %s", user_id, endpoint, error)
+            success = False
+    return success
+
+
 @observe("api.message_notifications.check_user_messages")
 async def check_user_messages(
     user: Dict[str, Any],
@@ -682,6 +696,9 @@ async def check_user_messages(
         return False
 
     subscriptions = await get_push_subscriptions(user_id)
+    if not subscriptions and previous_state and previous_state.get("pending_deliveries"):
+        previous_state.pop("pending_deliveries")
+        await save_message_notification_state(user_id, previous_state)
     if not subscriptions and mcp_events.MESSAGE not in user.get("mcp_events", ()):
         return False
 
@@ -733,7 +750,22 @@ async def check_user_messages(
         and _is_unread_conversation(conversation)
         and (conversation_id := _message_id(conversation))
     }
-    if mcp_events.enabled():
+    changed_ids = [
+        conversation_id
+        for conversation_id, signature in current_snapshot.items()
+        if (
+            has_baseline
+            and conversation_id in unread_ids
+            and previous_snapshot.get(conversation_id) != signature
+        )
+    ]
+
+    cache_ready = True
+    if changed_ids or mcp_events.MESSAGE in user.get("mcp_events", ()):
+        cache_ready = await _invalidate_poll_cache(
+            invalidate_cache, user_id, "/nachrichten/headers", "/nachrichten/conversation"
+        )
+    if cache_ready and mcp_events.enabled():
         try:
             await mcp_events.record_poll(
                 user_id, mcp_events.MESSAGE, "messages",
@@ -749,16 +781,6 @@ async def check_user_messages(
         await _record_poll_attempt(user_id, previous_state, local_now)
         return False
 
-    changed_ids = [
-        conversation_id
-        for conversation_id, signature in current_snapshot.items()
-        if (
-            has_baseline
-            and conversation_id in unread_ids
-            and previous_snapshot.get(conversation_id) != signature
-        )
-    ]
-
     subscriptions_by_endpoint = {
         subscription["endpoint"]: subscription
         for subscription in subscriptions
@@ -772,17 +794,6 @@ async def check_user_messages(
     )
 
     if changed_ids:
-        if invalidate_cache:
-            for endpoint in ("/nachrichten/headers", "/nachrichten/conversation"):
-                try:
-                    await invalidate_cache(user_id, endpoint)
-                except Exception as error:
-                    logger.warning(
-                        "Message cache invalidation failed for %s (%s): %s",
-                        user_id,
-                        endpoint,
-                        error,
-                    )
         first = details[changed_ids[0]]
         if current_user.get("show_preview", True):
             body = f"{first['sender']}: {first['subject']}"
@@ -836,7 +847,18 @@ async def _deliver_plan_updates(
     event_poll_started: float | None = None,
     invalidate_cache: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> Tuple[Dict[str, Any], bool]:
-    if event_poll_started is not None and mcp_events.enabled():
+    previous_entries = previous_state.get("entries")
+    scope_matches = previous_state.get("scope") == scope
+    new_ids = []
+    if scope_matches and isinstance(previous_entries, dict):
+        new_ids = [entry_id for entry_id in snapshot if entry_id not in previous_entries]
+
+    # The DSB loader refreshes its school-wide cache during the fetch.
+    cache_ready = True
+    record_events = event_poll_started is not None and mcp_events.enabled()
+    if not dsb and (new_ids or record_events):
+        cache_ready = await _invalidate_poll_cache(invalidate_cache, user_id, "/vertretungsplan")
+    if cache_ready and record_events:
         source = "dsb" if dsb else "native"
         try:
             await mcp_events.record_poll(
@@ -852,12 +874,6 @@ async def _deliver_plan_updates(
     if not subscriptions:
         return previous_state, False
 
-    previous_entries = previous_state.get("entries")
-    scope_matches = previous_state.get("scope") == scope
-    new_ids = []
-    if scope_matches and isinstance(previous_entries, dict):
-        new_ids = [entry_id for entry_id in snapshot if entry_id not in previous_entries]
-
     subscriptions_by_endpoint = {
         subscription["endpoint"]: subscription
         for subscription in subscriptions
@@ -869,11 +885,6 @@ async def _deliver_plan_updates(
     )
 
     if new_ids:
-        if invalidate_cache:
-            try:
-                await invalidate_cache(user_id, "/vertretungsplan")
-            except Exception as error:
-                logger.warning("Vertretungsplan cache invalidation failed for %s: %s", user_id, error)
         body = summaries[new_ids[0]] or "Der Vertretungsplan wurde ergänzt."
         if len(new_ids) > 1:
             body = f"{len(new_ids)} neue Einträge für deine Auswahl"
@@ -935,10 +946,19 @@ async def check_user_vertretungsplan(
         local_now = _notification_local_time(now)
         if _is_due(previous_state, NOTIFICATION_POLL_INTERVAL_MINUTES, local_now):
             native_checked_at = local_now.isoformat()
-    if native_checked_at is None and not dsb_due:
+    dsb_state = previous_state.get("dsb") or {}
+    pending = previous_state.get("pending_deliveries") or dsb_state.get("pending_deliveries")
+    if native_checked_at is None and not dsb_due and not pending:
         return False
 
     subscriptions = await get_push_subscriptions(user_id)
+    if pending and not subscriptions:
+        # Purge retries for removed endpoints even if a fetch fails or is not due.
+        previous_state.pop("pending_deliveries", None)
+        dsb_state.pop("pending_deliveries", None)
+        await save_vertretungsplan_notification_state(user_id, previous_state)
+    if native_checked_at is None and not dsb_due:
+        return False
     has_events = (
         str(user.get("vertretungsplan_class_mode") or "own") == "own"
         and mcp_events.TIMETABLE in user.get("mcp_events", ())

@@ -1689,3 +1689,72 @@ def test_mcp_only_accounts_leave_polling_capacity_for_push(monkeypatch):
         assert push_started.is_set()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("with_device", [False, True])
+def test_mcp_poll_invalidates_cached_reads_before_recording(monkeypatch, with_device):
+    from unittest.mock import AsyncMock
+
+    from api.api import AuthManager
+
+    async def scenario():
+        events = notifications.mcp_events
+        cache = AuthManager()
+        user_id = "synthetic-poll"
+        user = {"user_id": user_id, "enabled": True, "vertretungsplan_enabled": True,
+                "mcp_events": {events.MESSAGE, events.TIMETABLE}}
+        endpoints = {"messages": ["/nachrichten/headers", "/nachrichten/conversation"],
+                     "native": ["/vertretungsplan"]}
+        recorded = []
+
+        async def record(owner, name, source, *args, **kwargs):
+            for path in endpoints[source]:
+                assert await cache.get_cached(owner, path, "variant") is None
+            recorded.append(source)
+
+        portal = SimpleNamespace(
+            nachrichten_get_headers=lambda *_: {"success": True, "conversations": [
+                {"id": "new", "unread": True, "last_message_id": "1"}]},
+            vertretungsplan_get_plan=lambda *_: {"success": True, "days": [{"substitutions": [
+                {"klasse": "7A", "stunde": "1", "fach": "test"}]}]},
+            benutzer_get_data=lambda: {"success": True, "data": {"klasse": "7A"}},
+        )
+        for paths in endpoints.values():
+            for path in paths:
+                await cache.set_cache(user_id, path, "old", "variant")
+                assert await cache.get_cached(user_id, path, "variant") == "old"
+        monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
+        monkeypatch.setattr(events, "record_poll", record)
+        monkeypatch.setattr(notifications, "get_message_notification_state", AsyncMock(return_value={"conversations": {}}))
+        monkeypatch.setattr(notifications, "get_vertretungsplan_notification_state", AsyncMock(return_value={
+            "scope": {"mode": "own", "classes": ["7a"]}, "entries": {}}))
+        monkeypatch.setattr(notifications, "save_message_notification_state", AsyncMock())
+        monkeypatch.setattr(notifications, "save_vertretungsplan_notification_state", AsyncMock())
+        devices = [{"endpoint": "https://push.example/device"}] if with_device else []
+        monkeypatch.setattr(notifications, "get_push_subscriptions", AsyncMock(return_value=devices))
+        monkeypatch.setattr(notifications, "_send_push_payloads", AsyncMock(return_value={}))
+        monkeypatch.setattr(notifications, "overlay_headers", lambda _, result: asyncio.sleep(0, result))
+        now = datetime(2026, 8, 28, 10, tzinfo=ZoneInfo("Europe/Berlin"))
+        for poll in (notifications.check_user_messages, notifications.check_user_vertretungsplan):
+            await poll(user, AsyncMock(return_value=portal), now=now, invalidate_cache=cache.invalidate_endpoint_cache)
+        assert recorded == ["messages", "native"]
+
+    asyncio.run(scenario())
+
+
+def test_no_devices_clear_native_and_dsb_retries_before_early_return(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    now = datetime(2026, 8, 28, 10, tzinfo=ZoneInfo("Europe/Berlin"))
+    retry = {"https://push.example/device": [{"title": "stale"}]}
+    state = {"entries": {"native": "old"}, "checked_at": now.isoformat(),
+             "pending_deliveries": retry, "dsb": {"entries": {"dsb": "old"}, "pending_deliveries": retry}}
+    save = AsyncMock()
+    monkeypatch.setattr(notifications, "get_push_subscriptions", AsyncMock(return_value=[]))
+    monkeypatch.setattr(notifications, "get_vertretungsplan_notification_state", AsyncMock(return_value=state))
+    monkeypatch.setattr(notifications, "save_vertretungsplan_notification_state", save)
+    user = {"user_id": "synthetic-poll", "enabled": True, "vertretungsplan_enabled": True}
+    asyncio.run(notifications.check_user_vertretungsplan(user, None, now=now))
+    save.assert_awaited_once_with("synthetic-poll", {
+        "entries": {"native": "old"}, "checked_at": now.isoformat(), "dsb": {"entries": {"dsb": "old"}},
+    })
