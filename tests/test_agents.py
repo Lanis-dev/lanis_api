@@ -2890,7 +2890,18 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             assert "synthetic private data" not in repr(callbacks)
             assert all(headers["X-MCP-Subscription-Id"] != other["id"]
                        for payload, headers in callbacks if "eventId" in payload)
-            assert (await rpc("events/unsubscribe", message, auth=bob)).json()["result"] == {}
+            async def cancel_during_verify(url, body, headers, *, verification):
+                assert verification and headers["X-MCP-Subscription-Id"] == other["id"]
+                assert (await rpc("events/unsubscribe", message, auth=bob)).json()["result"] == {}
+                return 200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()
+
+            with monkeypatch.context() as pending:
+                pending.setattr(event_webhooks, "post", cancel_during_verify)
+                rotate = params(arguments={"conversation_id": "match"}, signing_secret=replacement)
+                # Cancel both a refresh and a fresh attempt while verification is pending.
+                for _ in range(2):
+                    response = (await rpc("events/subscribe", rotate, auth=bob)).json()
+                    assert response["error"]["message"] == "Subscription cancelled"
             async with store.database() as db:
                 assert await store.one(
                     db, "SELECT id FROM mcp_event_subscriptions WHERE id=?", (other["id"],)

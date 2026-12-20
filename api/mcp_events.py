@@ -24,6 +24,8 @@ VERIFICATION_SECONDS = 600
 MAX_ATTEMPTS = 5
 MAX_PENDING = 256
 _callback_gates = WeakValueDictionary()
+# Pending requests keep their shared cancellation signal alive only while in flight.
+_subscription_cancellations = WeakValueDictionary()
 
 
 def callback_gate(user_id):
@@ -226,6 +228,9 @@ async def change_subscription(grant, method, params):
             await db.execute(
                 "DELETE FROM mcp_event_subscriptions WHERE id=?", (subscription_id,)
             )
+            pending = _subscription_cancellations.pop(subscription_id, None)
+            if pending is not None:
+                pending.set()
         return {}
 
     ttl = params.get("ttlMs")
@@ -237,6 +242,8 @@ async def change_subscription(grant, method, params):
         webhooks.signing_key(secret)
     except ValueError:
         raise RPCError(-32602, "Invalid signing secret") from None
+    # Register before yielding. Never hold the account lock during verification.
+    cancelled = _subscription_cancellations.setdefault(subscription_id, asyncio.Event())
     if not await store.rate_limit("mcp-events:" + grant_id, 30, 60):
         raise RPCError(-32000, "Subscription rate limit exceeded")
 
@@ -266,6 +273,8 @@ async def change_subscription(grant, method, params):
     lock = await account_lifecycle_lock(user_id)
     async with lock.shared(), store.database(True) as db:
         now = time.time()
+        if cancelled.is_set():
+            raise RPCError(-32000, "Subscription cancelled")
         expires = now + ttl / 1000
         if not await store.one(
             db,
