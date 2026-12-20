@@ -1827,3 +1827,83 @@ def test_slow_mcp_poll_does_not_block_next_push_tick(monkeypatch):
         assert stopped.is_set()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("queued", [True, False])
+def test_new_push_device_gets_current_dsb_slot_after_mcp_poll(monkeypatch, queued):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        state = notifications._PollState()
+        users = [{"user_id": "alice", "mcp_only": True}]
+        started = asyncio.Event()
+        release = asyncio.Event()
+        observed = []
+
+        async def messages(user, _client):
+            if user.get("mcp_only"):
+                started.set()
+                await release.wait()
+            elif user["user_id"] == "bob":
+                release.set()
+
+        async def plan(user, _client, *, get_dsb_plan, **kwargs):
+            if user["user_id"] == "alice":
+                observed.append(await get_dsb_plan("school") if get_dsb_plan else None)
+
+        monkeypatch.setattr(notifications, "get_enabled_notification_users", AsyncMock(return_value=users))
+        monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", AsyncMock(return_value={"school_id": "school"}))
+        monkeypatch.setattr(notifications, "check_user_messages", messages)
+        monkeypatch.setattr(notifications, "check_user_vertretungsplan", plan)
+        if queued:
+            state.event_slots = asyncio.Semaphore(0)
+        try:
+            await notifications.run_message_notification_cycle(None, scheduler=state)
+            if not queued:
+                await asyncio.wait_for(started.wait(), 2)
+            users[:] = [{"user_id": "alice"}, {"user_id": "bob"}]
+            fresh = (123.0, {"success": True})
+            await asyncio.wait_for(notifications.run_message_notification_cycle(
+                None, scheduler=state, get_dsb_plan=AsyncMock(return_value=fresh),
+            ), 2)
+            assert observed == ([fresh] if queued else [None, fresh])
+            assert not state.pending and not state.running
+        finally:
+            await state.close()
+
+    asyncio.run(scenario())
+
+
+def test_delayed_mcp_poll_shares_only_current_dsb_slot(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        state = notifications._PollState()
+        users = [{"user_id": "slow", "mcp_only": True}, {"user_id": "push"}]
+        slot = 1
+        release = asyncio.Event()
+        observed = []
+
+        async def plan(user, _client, *, get_dsb_plan, **kwargs):
+            if user["user_id"] == "slow":
+                await release.wait()
+            observed.append(await get_dsb_plan("school"))
+
+        monkeypatch.setattr(notifications, "_dsb_poll_slot", lambda now: slot)
+        monkeypatch.setattr(notifications, "get_enabled_notification_users", AsyncMock(return_value=users))
+        monkeypatch.setattr(auth_db, "get_refresh_token_by_user_id", AsyncMock(return_value={"school_id": "school"}))
+        monkeypatch.setattr(notifications, "check_user_messages", AsyncMock())
+        monkeypatch.setattr(notifications, "check_user_vertretungsplan", plan)
+        load = AsyncMock(side_effect=[(1, {}), (2, {})])
+        try:
+            await notifications.run_message_notification_cycle(None, scheduler=state, get_dsb_plan=load)
+            slot = 2
+            await notifications.run_message_notification_cycle(None, scheduler=state, get_dsb_plan=load)
+            release.set()
+            await asyncio.wait_for(state.pending["slow"], 2)
+            assert observed == [(1, {}), (2, {}), (2, {})]
+            assert load.await_count == 2
+        finally:
+            await state.close()
+
+    asyncio.run(scenario())

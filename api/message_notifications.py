@@ -1122,6 +1122,14 @@ class _PollState:
         self.slots = asyncio.Semaphore(MAX_CONCURRENT_USER_POLLS)
         self.event_slots = asyncio.Semaphore(max(1, MAX_CONCURRENT_USER_POLLS // 2))
         self.pending: dict[str, asyncio.Task] = {}
+        self.running: set[str] = set()
+        self.dsb_slot: datetime | None = None
+        self.dsb_plans: dict[str, asyncio.Future[DsbPlanObservation]] = {}
+
+    def select_dsb_slot(self, slot: datetime | None) -> None:
+        if slot != self.dsb_slot:
+            self.dsb_slot = slot
+            self.dsb_plans.clear()
 
     async def close(self):
         tasks = list(self.pending.values())
@@ -1143,17 +1151,28 @@ async def run_message_notification_cycle(
     """Standalone cycles drain all work. Scheduled cycles await push users only."""
     users = await get_enabled_notification_users()
     state = scheduler or _PollState()
-    dsb_plans: Dict[str, asyncio.Future[DsbPlanObservation]] = {}
 
     async def load_dsb_plan(school_id: str) -> DsbPlanObservation:
         if not get_dsb_plan or not school_id:
             return wall_time.time(), None
-        if school_id not in dsb_plans:
-            dsb_plans[school_id] = asyncio.ensure_future(get_dsb_plan(school_id))
-        return await dsb_plans[school_id]
+        # A queued check may reach the loader several ticks after dispatch.
+        state.select_dsb_slot(_dsb_poll_slot(now))
+        if school_id not in state.dsb_plans:
+            state.dsb_plans[school_id] = asyncio.ensure_future(get_dsb_plan(school_id))
+        return await state.dsb_plans[school_id]
 
     async def check_with_limit(user: Dict[str, Any]) -> None:
+        user_id = str(user.get("user_id") or "")
+        if not user_id:
+            return
+        if not user.get("mcp_only") and (pending := state.pending.get(user_id)):
+            # Promote queued work immediately. Drain an active check before
+            # applying this tick's push snapshot and DSB loader for the user.
+            if user_id not in state.running:
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
         async with (state.event_slots if user.get("mcp_only") else nullcontext()), state.slots:
+            state.running.add(user_id)
             try:
                 # Keep polling inside the account deletion barrier. The user list is a
                 # snapshot, so re-check the persisted account after acquiring
@@ -1161,9 +1180,6 @@ async def run_message_notification_cycle(
                 from .account_data import account_lifecycle_lock
                 from .auth_db import get_refresh_token_by_user_id
 
-                user_id = str(user.get("user_id") or "")
-                if not user_id:
-                    return
                 lock = await account_lifecycle_lock(user_id)
                 async with lock.shared():
                     session = await get_refresh_token_by_user_id(user_id)
@@ -1190,14 +1206,15 @@ async def run_message_notification_cycle(
                 raise
             except Exception as error:
                 logger.warning("Message notification poll crashed: %s", error)
+            finally:
+                state.running.discard(user_id)
 
     foreground = []
     for user in users:
         user_id = user["user_id"]
-        # A device may have been added since the previous snapshot.
-        if user_id in state.pending:
-            continue
         if scheduler and user.get("mcp_only"):
+            if user_id in state.pending:
+                continue
             task = asyncio.create_task(check_with_limit(user))
             state.pending[user_id] = task
             task.add_done_callback(lambda _, uid=user_id: state.pending.pop(uid))
@@ -1227,6 +1244,7 @@ async def run_message_notification_scheduler(
         while True:
             try:
                 dsb_slot = _dsb_poll_slot() if get_dsb_plan is not None else None
+                state.select_dsb_slot(dsb_slot)
                 poll_dsb = dsb_slot is not None and dsb_slot != last_dsb_slot
                 if poll_dsb:
                     last_dsb_slot = dsb_slot
