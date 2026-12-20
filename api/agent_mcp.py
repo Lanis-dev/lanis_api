@@ -579,7 +579,7 @@ async def lanis_message(
         ),
     ],
 ) -> dict[str, Any]:
-    """Nachrichten conversation contents. With messages:mark-read permission, fetches fresh contents and marks the conversation read. Otherwise returns cached contents, or MESSAGE_NOT_CACHED."""
+    """Nachrichten conversation contents. With messages:mark-read permission, fetches fresh contents and marks the conversation read. Otherwise returns the last cached contents, which may predate a message.received event, or MESSAGE_NOT_CACHED. Use lanis_messages for current headers."""
     from .api import _make_param_key, sessions
 
     async def read(auth):

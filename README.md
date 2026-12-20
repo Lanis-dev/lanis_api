@@ -296,8 +296,11 @@ Polling remains subject to each account's active time window, interval, unread-m
 ## MCP Events
 
 The authenticated Streamable HTTP endpoint at `/mcp` can advertise MCP Events
-when the API starts with `LANIS_MCP_EVENTS_ENABLED=1`. The catalog follows the
-connected OAuth grant:
+when the API starts with `LANIS_MCP_EVENTS_ENABLED=1`. Clients must explicitly
+request `events:subscribe` and the owner must approve it under custom permissions.
+This allows ongoing delivery to external URLs chosen by that client. Existing
+connections must reconnect to request it. Neither preset includes it.
+Each event also requires the corresponding read scope below.
 
 | Event | OAuth scope | Trigger and payload |
 | --- | --- | --- |
@@ -309,6 +312,11 @@ keep a valid LANIS login. MCP subscriptions can drive those existing polls
 without a registered push device. Poll cadence and feed availability still
 apply. For timetable events, use the own-class setting. Each subscription
 baselines silently on its first successful poll for each feed.
+
+After a message event, use `lanis_messages` for current headers. MCP-only
+polls preserve previously opened conversation bodies. Without
+`messages:mark-read`, `lanis_message` can only return cached content, which
+may predate the event, or `MESSAGE_NOT_CACHED`.
 
 Each delivery attempt checks the live school app manifest using the same
 access rules as the matching MCP read tool. This adds a portal request per

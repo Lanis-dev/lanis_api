@@ -1711,7 +1711,8 @@ def test_mcp_poll_invalidates_cached_reads_before_recording(monkeypatch, with_de
             if kwargs.get("before_enqueue"):
                 assert await kwargs["before_enqueue"]()
             for path in endpoints[source]:
-                assert await cache.get_cached(owner, path, "variant") is None
+                expected = "old" if path == "/nachrichten/conversation" and not with_device else None
+                assert await cache.get_cached(owner, path, "variant") == expected
             recorded.append(source)
 
         portal = SimpleNamespace(

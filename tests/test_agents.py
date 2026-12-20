@@ -2704,9 +2704,16 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                 cid, code, _ = await request_grant(c, scopes, owner_headers=owner_headers)
                 return (await exchange(c, cid, code)).json()["access_token"]
 
-            alice = await token("messages:read timetable:read")
-            bob = await token("messages:read", BOB)
-            denied = await token("schoolwork:read")
+            monkeypatch.delenv("LANIS_MCP_EVENTS_ENABLED", raising=False)
+            assert "events:subscribe" not in (await agents.resource_metadata())["scopes_supported"]
+            denied = await token("messages:read timetable:read")
+            monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
+            supported = (await agents.resource_metadata())["scopes_supported"]
+            assert "events:subscribe" in supported
+            assert "events:subscribe" not in agents.DEFAULT_SCOPES.split()
+            assert all("events:subscribe" not in preset for preset in agents.access_presets(supported).values())
+            alice = await token("messages:read timetable:read events:subscribe")
+            bob = await token("messages:read events:subscribe", BOB)
 
             async def rpc(method, params=None, *, auth=alice, **extra_headers):
                 headers = {"Accept": "application/json, text/event-stream", **extra_headers}
@@ -2741,6 +2748,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
 
             message = params(arguments={"conversation_id": "match"})
             timetable = params(mcp_events.TIMETABLE)
+            assert (await rpc("events/subscribe", message, auth=denied)).json()["error"]["code"] == -32001
             assert (await rpc("events/subscribe", timetable, auth=bob)).json()["error"]["code"] == -32001
             assert (await rpc("events/subscribe", params(arguments={"unknown": "x"}))).json()["error"]["code"] == -32602
             invalid = params()
@@ -2994,7 +3002,9 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                 )
             async def edit_during_verify(url, body, headers, *, verification):
                 assert verification
-                for scopes in (["messages:read"], ["messages:read", "timetable:read"]):
+                read = ["messages:read", "timetable:read"]
+                remaining = read if keep_session else ["messages:read", "events:subscribe"]
+                for scopes in (remaining, [*read, "events:subscribe"]):
                     update = await c.patch(grant_route, headers=HEAD, json={"name": "Agent", "scopes": scopes})
                     assert update.status_code == 200
                 return 200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()
@@ -3086,11 +3096,11 @@ def test_mcp_event_delivery_ordering_with_grant_revocation(environment, monkeypa
 
     async def scenario():
         async with client() as c:
-            cid, code, _ = await request_grant(c, "messages:read")
+            cid, code, _ = await request_grant(c, "messages:read events:subscribe")
             tokens = (await exchange(c, cid, code)).json()
             token = tokens["access_token"]
             grant = await agents.authenticate(token)
-            other_cid, other_code, _ = await request_grant(c, "messages:read", owner_headers=BOB)
+            other_cid, other_code, _ = await request_grant(c, "messages:read events:subscribe", owner_headers=BOB)
             other_token = (await exchange(c, other_cid, other_code)).json()["access_token"]
             other_grant = await agents.authenticate(other_token)
             callback_data = auth_db._encrypt_password(mcp_events.canonical({
@@ -3217,7 +3227,8 @@ def test_mcp_backlog_reconsiders_still_visible_changes(environment, monkeypatch)
         user = HEAD["X-Session-Token"]
         await auth_db.save_notification_preferences(user, {"enabled": True})
         async with client() as c:
-            cid, code, _ = await request_grant(c, "messages:read")
+            monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
+            cid, code, _ = await request_grant(c, "messages:read events:subscribe")
             grant = await agents.authenticate((await exchange(c, cid, code)).json()["access_token"])
         async with store.database(True) as db:
             await db.execute(
@@ -3304,7 +3315,8 @@ def test_mcp_retries_event_after_callback_rotation(environment, monkeypatch, sta
 
     async def scenario():
         async with client() as c:
-            cid, code, _ = await request_grant(c, "messages:read")
+            monkeypatch.setenv("LANIS_MCP_EVENTS_ENABLED", "1")
+            cid, code, _ = await request_grant(c, "messages:read events:subscribe")
             grant = await agents.authenticate((await exchange(c, cid, code)).json()["access_token"])
         delivery = {"mode": "webhook", "url": "https://receiver.example/events",
                     "secret": "whsec_" + base64.b64encode(b"a" * 32).decode()}

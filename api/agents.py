@@ -133,12 +133,28 @@ RESTRICTED_SCOPES = [
 ]
 # Clients request the complete capability ceiling; the person chooses the grant.
 DEFAULT_SCOPES = " ".join(SCOPES)
+# External delivery requires an explicit request and custom owner consent.
+ALL_SCOPES = {
+    **SCOPES,
+    "events:subscribe": {
+        "title": "Ereignisse an externe Dienste senden",
+        "description": "Der Agent darf IDs und Zeitpunkte neuer Nachrichten und Vertretungen fortlaufend an von ihm gewählte Webhooks senden. Keine Nachrichtentexte oder Pläne.",
+        "group": "Sensible Daten",
+        "sensitive": True,
+    },
+}
+
+
+def advertised_scopes():
+    from .mcp_events import enabled
+
+    return ALL_SCOPES if enabled() else SCOPES
 
 
 def access_presets(requested):
     return {
         "restricted": [s for s in RESTRICTED_SCOPES if s in requested],
-        "full": list(requested) if set(SCOPES).issubset(requested) else None,
+        "full": list(SCOPES) if set(SCOPES).issubset(requested) else None,
     }
 
 
@@ -243,7 +259,7 @@ async def resource_metadata():
     return {
         "resource": api_url() + "/mcp",
         "authorization_servers": [api_url()],
-        "scopes_supported": list(SCOPES),
+        "scopes_supported": list(advertised_scopes()),
         "bearer_methods_supported": ["header"],
     }
 
@@ -261,7 +277,7 @@ async def authorization_metadata():
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": list(SCOPES),
+        "scopes_supported": list(advertised_scopes()),
     }
 
 
@@ -359,7 +375,7 @@ async def authorize(
             "invalid_request", "A bounded, nonempty state value is required."
         )
     scopes = list(dict.fromkeys(scope.split()))
-    if not scopes or set(scopes) - SCOPES.keys():
+    if not scopes or set(scopes) - advertised_scopes().keys():
         return oauth_error("invalid_scope", "Request one or more advertised scopes.")
     if resource and resource != api_url() + "/mcp":
         return oauth_error(
@@ -447,7 +463,7 @@ async def authorization_details(request_id: str, auth: Annotated[Any, Depends(ow
             "client_name": client_name,
             "client_id": data["client_id"],
             "redirect_origin": urlsplit(data["redirect_uri"]).netloc,
-            "scopes": [{"id": s, **SCOPES[s]} for s in data["scopes"]],
+            "scopes": [{"id": s, **ALL_SCOPES[s]} for s in data["scopes"]],
             "username": auth.username,
             "school_id": auth.school_id,
             "verified": verified,
@@ -460,7 +476,7 @@ async def authorization_details(request_id: str, auth: Annotated[Any, Depends(ow
 class Decision(BaseModel):
     approve: bool
     mode: Literal["restricted", "full", "custom"] = "custom"
-    scopes: list[str] = Field(default_factory=list, max_length=20)
+    scopes: list[str] = Field(default_factory=list, max_length=len(ALL_SCOPES))
     name: str = Field(default="", max_length=100)
 
 
@@ -675,7 +691,7 @@ async def list_agents(auth: Annotated[Any, Depends(owner)]):
             if is_demo_user(auth.user_id)
             else channels(),
             "connections": await store.connections(auth.user_id),
-            "scopes": SCOPES,
+            "scopes": advertised_scopes(),
             "mcp_url": api_url() + "/mcp",
             "presets": access_presets(list(SCOPES)),
         },
@@ -686,7 +702,7 @@ async def list_agents(auth: Annotated[Any, Depends(owner)]):
 class ConnectionUpdate(BaseModel):
     mode: Literal["restricted", "full", "custom"] = "custom"
     name: str = Field(min_length=1, max_length=100)
-    scopes: list[str] = Field(max_length=20)
+    scopes: list[str] = Field(max_length=len(ALL_SCOPES))
 
 
 @router.patch("/agents/{grant_id}")

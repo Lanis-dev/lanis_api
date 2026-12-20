@@ -158,13 +158,17 @@ def callback_data(row):
     return json.loads(auth_db._decrypt_password(row["callback"]))
 
 
+def permitted(name, scopes):
+    return "events:subscribe" in scopes and EVENTS[name][0] in scopes
+
+
 async def grant_allows(db, user_id, grant_id, name):
     row = await store.one(
         db,
         "SELECT data FROM agent_grants WHERE id=? AND user_id=? AND revoked=0",
         (grant_id, user_id),
     )
-    return row and EVENTS[name][0] in json.loads(row["data"])["scopes"]
+    return row and permitted(name, json.loads(row["data"])["scopes"])
 
 
 async def verify(url, secret, subscription_id):
@@ -208,7 +212,7 @@ async def change_subscription(grant, method, params):
         or delivery.get("mode") != "webhook"
     ):
         raise RPCError(-32602, "Invalid event, arguments, or delivery mode")
-    if subscribing and (EVENTS[name][0] not in grant["scopes"] or is_demo_user(grant["user_id"])):
+    if subscribing and (not permitted(name, grant["scopes"]) or is_demo_user(grant["user_id"])):
         raise RPCError(-32001, "Event permission required")
     raw_url = delivery.get("url")
     try:
@@ -291,7 +295,7 @@ async def change_subscription(grant, method, params):
         # Restoring a removed scope must not revive an earlier verification.
         if current.get("revision") != grant.get("revision"):
             raise RPCError(-32001, "Connection changed")
-        if EVENTS[name][0] not in current["scopes"]:
+        if not permitted(name, current["scopes"]):
             raise RPCError(-32001, "Event permission required")
         await prune(db, now)
         existing = await store.one(
@@ -350,7 +354,7 @@ async def dispatch(grant, method, params):
     if method == "events/list":
         return {
             "events": [
-                event for scope, event in EVENTS.values() if scope in grant["scopes"]
+                event for name, (_, event) in EVENTS.items() if permitted(name, grant["scopes"])
             ]
             if not is_demo_user(grant["user_id"])
             else []
@@ -387,7 +391,7 @@ async def record_poll(
         ) as cursor:
             subscriptions = await cursor.fetchall()
         for sub in subscriptions:
-            if EVENTS[name][0] not in json.loads(sub["data"])["scopes"]:
+            if not permitted(name, json.loads(sub["data"])["scopes"]):
                 continue
             current = revisions
             if (item := sub["filter_id"]) is not None:
@@ -439,7 +443,7 @@ async def record_poll(
 
 async def remove_unpermitted_subscriptions(db, grant_id, scopes):
     forbidden = [
-        (grant_id, name) for name, (scope, _) in EVENTS.items() if scope not in scopes
+        (grant_id, name) for name in EVENTS if not permitted(name, scopes)
     ]
     await db.executemany(
         "DELETE FROM mcp_event_subscriptions WHERE grant_id=? AND name=?", forbidden

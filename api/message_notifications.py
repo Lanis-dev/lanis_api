@@ -773,13 +773,15 @@ async def check_user_messages(
         )
     ]
 
-    async def invalidate_messages():
-        return await _invalidate_poll_cache(
-            invalidate_cache, user_id, "/nachrichten/headers", "/nachrichten/conversation"
-        )
+    async def invalidate_headers():
+        # MCP announces header activity. Read-only clients can still use the
+        # last opened bodies without acknowledging a new message.
+        return await _invalidate_poll_cache(invalidate_cache, user_id, "/nachrichten/headers")
 
     push_changed = subscriptions and changed_ids
-    cache_ready = not push_changed or await invalidate_messages()
+    cache_ready = not push_changed or await _invalidate_poll_cache(
+        invalidate_cache, user_id, "/nachrichten/headers", "/nachrichten/conversation"
+    )
     if cache_ready and mcp_events.enabled():
         try:
             await mcp_events.record_poll(
@@ -787,7 +789,7 @@ async def check_user_messages(
                 {item: hashlib.sha256(revision.encode()).hexdigest()
                  for item, revision in current_snapshot.items()},
                 started_at=started_at, eligible=unread_ids,
-                before_enqueue=None if push_changed else invalidate_messages,
+                before_enqueue=None if push_changed else invalidate_headers,
             )
         except aiosqlite.Error:
             logger.error("MCP message event recording failed")
