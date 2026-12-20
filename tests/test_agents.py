@@ -2825,6 +2825,11 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             await mcp_events.record_poll(user_id, mcp_events.TIMETABLE, "native", {}, started_at=stale_start)
             async with store.database() as db:
                 assert not await store.one(db, "SELECT 1 FROM mcp_event_checkpoints")
+            # A device was removed after the push consumer established its own baseline.
+            scope = notifications._vertretungsplan_scope(prefs, "7B")
+            old_plan = {"scope": scope, "entries": {}}
+            await auth_db.save_message_notification_state(user_id, {"conversations": {}})
+            await auth_db.save_vertretungsplan_notification_state(user_id, {**old_plan, "dsb": old_plan})
             portal.revision += 1
             portal.periods["7B"] += 1
             await poll(1)
@@ -2845,7 +2850,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             assert not await mcp_events.deliver_batch(limit=1)
             async with store.database(True) as db:
                 await db.execute("DROP TRIGGER test_fail_enqueue")
-            # Push checkpoints advanced, but MCP still sees the same changes.
+            # MCP must still see the changes after a failed enqueue.
             await poll(3)
             assert await mcp_events.deliver_batch(limit=1)
             assert callbacks[-1][0]["data"] == {"conversation_id": "match"}
@@ -2885,10 +2890,21 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             assert (await rpc("events/unsubscribe", message, auth=bob)).json()["result"] == {}
             assert not await mcp_events.deliver_batch(limit=1)
 
+            assert (await auth_db.get_message_notification_state(user_id))["conversations"] == {}
+            saved = await auth_db.get_vertretungsplan_notification_state(user_id)
+            assert saved["entries"] == {} and saved["dsb"] == old_plan
             portal.available = False
             await poll(4)
             portal.available = True
-            await poll(5)
+            # Re-registering a device should deliver all three still-visible changes.
+            from unittest.mock import AsyncMock
+            with monkeypatch.context() as push:
+                device = {"endpoint": "https://push.example/device"}
+                send = AsyncMock(return_value={device["endpoint"]: "delivered"})
+                push.setattr(notifications, "get_push_subscriptions", AsyncMock(return_value=[device]))
+                push.setattr(notifications, "_send_push_payloads", send)
+                await poll(5)
+                assert send.await_count == 3
             assert not await mcp_events.deliver_batch(limit=1)
             portal.periods["7B"] -= 1
             await poll(6)
@@ -3155,5 +3171,39 @@ def test_mcp_backlog_reconsiders_still_visible_changes(environment, monkeypatch)
                 if expected:
                     assert expected in rows[0]["payload"]
                 await db.execute("DELETE FROM mcp_event_outbox")
+
+    asyncio.run(scenario())
+
+
+def test_replay_revokes_before_callback_drain_even_if_cancelled(environment, monkeypatch):
+    async def scenario():
+        async with client() as c:
+            cid, code, _ = await request_grant(c)
+            tokens = (await exchange(c, cid, code)).json()
+            refresh = {"grant_type": "refresh_token", "client_id": cid,
+                       "refresh_token": tokens["refresh_token"]}
+            rotated = (await c.post("/oauth/token", data=refresh)).json()
+            grant = await agents.authenticate(rotated["access_token"])
+            lock = store.grant_lock(grant["id"])
+            draining = asyncio.Event()
+
+            def callback_lock(grant_id):
+                assert grant_id == grant["id"]
+                draining.set()
+                return lock
+
+            monkeypatch.setattr(store, "grant_lock", callback_lock)
+            async with lock:
+                replay = asyncio.create_task(c.post("/oauth/token", data=refresh))
+                try:
+                    await asyncio.wait_for(draining.wait(), 2)
+                    assert not replay.done()
+                    assert await agents.authenticate(rotated["access_token"]) is None
+                    fresh = {**refresh, "refresh_token": rotated["refresh_token"]}
+                    assert (await c.post("/oauth/token", data=fresh)).json()["error"] == "invalid_grant"
+                finally:
+                    replay.cancel()
+                    await asyncio.gather(replay, return_exceptions=True)
+            assert await agents.authenticate(rotated["access_token"]) is None
 
     asyncio.run(scenario())

@@ -596,10 +596,11 @@ async def token(request: Request):
         if not row["used"]:
             return await _exchange_unused_token(db, row, kind, form, client_id)
 
-    # Release the SQLite writer before waiting for a delivery to finish.
-    async with store.grant_lock(row["grant_id"]), store.database(True) as db:
+        # Deny new use in the transaction that detects replay, even if the
+        # request is cancelled while waiting for an existing callback to drain.
         await db.execute("UPDATE agent_grants SET revoked=1 WHERE id=?", (row["grant_id"],))
-    return oauth_error("invalid_grant", "Token replay detected. Reconnect LANIS.")
+    async with store.grant_lock(row["grant_id"]):
+        return oauth_error("invalid_grant", "Token replay detected. Reconnect LANIS.")
 
 
 async def _exchange_unused_token(db, row, kind, form, client_id):

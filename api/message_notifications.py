@@ -402,7 +402,7 @@ def _get_pending_deliveries(
     return pending
 
 
-async def _record_failed_poll(
+async def _record_poll_attempt(
     user_id: str, previous_state: Dict[str, Any] | None, checked_at: datetime
 ) -> None:
     state = dict(previous_state) if isinstance(previous_state, dict) else {}
@@ -692,7 +692,7 @@ async def check_user_messages(
         result = await overlay_headers(user_id, result)
     except Exception as error:
         logger.warning("Message notification poll failed for %s: %s", user_id, error)
-        await _record_failed_poll(user_id, previous_state, local_now)
+        await _record_poll_attempt(user_id, previous_state, local_now)
         return False
 
     if not result.get("success"):
@@ -701,7 +701,7 @@ async def check_user_messages(
             user_id,
             result.get("error"),
         )
-        await _record_failed_poll(user_id, previous_state, local_now)
+        await _record_poll_attempt(user_id, previous_state, local_now)
         return False
 
     current_user = user
@@ -710,7 +710,7 @@ async def check_user_messages(
             current_user = {**user, **(await get_preferences(user_id))}
         except Exception as error:
             logger.warning("Message notification preferences read failed for %s: %s", user_id, error)
-            await _record_failed_poll(user_id, previous_state, local_now)
+            await _record_poll_attempt(user_id, previous_state, local_now)
             return False
         if (
             not current_user.get("enabled")
@@ -733,6 +733,22 @@ async def check_user_messages(
         and _is_unread_conversation(conversation)
         and (conversation_id := _message_id(conversation))
     }
+    if mcp_events.enabled():
+        try:
+            await mcp_events.record_poll(
+                user_id, mcp_events.MESSAGE, "messages",
+                {item: hashlib.sha256(revision.encode()).hexdigest()
+                 for item, revision in current_snapshot.items()},
+                started_at=started_at, eligible=unread_ids,
+            )
+        except aiosqlite.Error:
+            logger.error("MCP message event recording failed")
+
+    if not subscriptions:
+        # Keep the shared polling cadence without consuming the push baseline.
+        await _record_poll_attempt(user_id, previous_state, local_now)
+        return False
+
     changed_ids = [
         conversation_id
         for conversation_id, signature in current_snapshot.items()
@@ -783,17 +799,6 @@ async def check_user_messages(
         for endpoint in subscriptions_by_endpoint:
             pending_deliveries[endpoint] = [payload]
 
-    if mcp_events.enabled():
-        try:
-            await mcp_events.record_poll(
-                user_id, mcp_events.MESSAGE, "messages",
-                {item: hashlib.sha256(revision.encode()).hexdigest()
-                 for item, revision in current_snapshot.items()},
-                started_at=started_at, eligible=unread_ids,
-            )
-        except aiosqlite.Error:
-            logger.error("MCP message event recording failed")
-
     deliveries = {
         endpoint: (subscriptions_by_endpoint[endpoint], queued[-1])
         for endpoint, queued in pending_deliveries.items()
@@ -831,6 +836,22 @@ async def _deliver_plan_updates(
     event_poll_started: float | None = None,
     invalidate_cache: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> Tuple[Dict[str, Any], bool]:
+    if event_poll_started is not None and mcp_events.enabled():
+        source = "dsb" if dsb else "native"
+        try:
+            await mcp_events.record_poll(
+                user_id, mcp_events.TIMETABLE, source,
+                {hashlib.sha256(f"{source}:{item}".encode()).hexdigest(): item
+                 for item in snapshot},
+                started_at=event_poll_started,
+                scope=hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest(),
+            )
+        except aiosqlite.Error:
+            logger.error("MCP substitution event recording failed")
+
+    if not subscriptions:
+        return previous_state, False
+
     previous_entries = previous_state.get("entries")
     scope_matches = previous_state.get("scope") == scope
     new_ids = []
@@ -866,19 +887,6 @@ async def _deliver_plan_updates(
         }
         for endpoint in subscriptions_by_endpoint:
             pending_deliveries[endpoint] = [payload]
-
-    if event_poll_started is not None and mcp_events.enabled():
-        source = "dsb" if dsb else "native"
-        try:
-            await mcp_events.record_poll(
-                user_id, mcp_events.TIMETABLE, source,
-                {hashlib.sha256(f"{source}:{item}".encode()).hexdigest(): item
-                 for item in snapshot},
-                started_at=event_poll_started,
-                scope=hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest(),
-            )
-        except aiosqlite.Error:
-            logger.error("MCP substitution event recording failed")
 
     deliveries = {
         endpoint: (subscriptions_by_endpoint[endpoint], queued[-1])
@@ -1035,10 +1043,11 @@ async def check_user_vertretungsplan(
             event_poll_started=native_started_at if emit_mcp_events else None,
             invalidate_cache=invalidate_cache,
         )
-        next_state.pop("pending_deliveries", None)
-        next_state.update(native_state)
+        if subscriptions:
+            next_state.pop("pending_deliveries", None)
+            next_state.update(native_state)
 
-    elif retry_native and previous_state.get("scope") == scope:
+    elif subscriptions and retry_native and previous_state.get("scope") == scope:
         # Retry existing pushes without treating an unavailable plan as an empty one.
         native_state, _ = await _deliver_plan_updates(
             user_id, previous_state, scope, previous_state.get("entries", {}), {}, subscriptions,
@@ -1054,11 +1063,13 @@ async def check_user_vertretungsplan(
             item["id"]: " · ".join(filter(None, (item["meta"], item["detail"], item["title"])))
             for item in items
         }
-        next_state["dsb"], dsb_changed = await _deliver_plan_updates(
+        dsb_state, dsb_changed = await _deliver_plan_updates(
             user_id, previous_state.get("dsb") or {}, scope, snapshot, summaries,
             subscriptions, dsb=True,
             event_poll_started=dsb_started_at if emit_mcp_events else None,
         )
+        if subscriptions:
+            next_state["dsb"] = dsb_state
 
     await save_vertretungsplan_notification_state(user_id, next_state)
     return native_changed or dsb_changed
