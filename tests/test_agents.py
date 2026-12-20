@@ -2890,6 +2890,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             assert "synthetic private data" not in repr(callbacks)
             assert all(headers["X-MCP-Subscription-Id"] != other["id"]
                        for payload, headers in callbacks if "eventId" in payload)
+
             async def cancel_during_verify(url, body, headers, *, verification):
                 assert verification and headers["X-MCP-Subscription-Id"] == other["id"]
                 assert (await rpc("events/unsubscribe", message, auth=bob)).json()["result"] == {}
@@ -2907,6 +2908,19 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                     db, "SELECT id FROM mcp_event_subscriptions WHERE id=?", (other["id"],)
                 ) is None
             assert (await rpc("events/unsubscribe", message, auth=bob)).json()["result"] == {}
+            limit = store.rate_limit
+
+            async def cancel_before_verify(key, *args, **kwargs):
+                if key.startswith("mcp-events:") and kwargs.get("db") is None:
+                    assert (await rpc("events/unsubscribe", message, auth=bob)).json()["result"] == {}
+                return await limit(key, *args, **kwargs)
+
+            with monkeypatch.context() as pending:
+                pending.setattr(store, "rate_limit", cancel_before_verify)
+                count = len(callbacks)
+                response = (await rpc("events/subscribe", message, auth=bob)).json()
+                assert response["error"]["message"] == "Subscription cancelled"
+                assert len(callbacks) == count
             assert not await mcp_events.deliver_batch(limit=1)
 
             assert (await auth_db.get_message_notification_state(user_id))["conversations"] == {}
@@ -3257,5 +3271,47 @@ def test_unchanged_native_push_poll_keeps_cache_without_mcp_subscription(environ
             event_poll_started=time.time(), invalidate_cache=cache.invalidate_endpoint_cache,
         )
         assert await cache.get_cached(user, "/vertretungsplan") == "cached"
+
+    asyncio.run(scenario())
+
+
+def test_mcp_stale_410_retries_event_after_callback_rotation(environment, monkeypatch):
+    import json
+
+    from api import event_webhooks, mcp_events
+
+    async def scenario():
+        async with client() as c:
+            cid, code, _ = await request_grant(c, "messages:read")
+            grant = await agents.authenticate((await exchange(c, cid, code)).json()["access_token"])
+        delivery = {"mode": "webhook", "url": "https://receiver.example/events",
+                    "secret": "whsec_" + base64.b64encode(b"a" * 32).decode()}
+        params = {"name": mcp_events.MESSAGE, "delivery": delivery}
+        attempts = []
+
+        async def receiver(url, body, headers, *, verification=False, expires=None):
+            if verification:
+                return 200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()
+            attempts.append(headers["webhook-id"])
+            if len(attempts) == 1:
+                delivery["secret"] = "whsec_" + base64.b64encode(b"b" * 32).decode()
+                await mcp_events.change_subscription(grant, "events/subscribe", params)
+                return 410, b""
+            return 204, b""
+
+        monkeypatch.setattr(event_webhooks, "post", receiver)
+        sub = await mcp_events.change_subscription(grant, "events/subscribe", params)
+        async with store.database(True) as db:
+            await db.execute(
+                "INSERT INTO mcp_event_outbox (subscription_id,event_id,payload,due) VALUES (?, 'event', '{}', 0)",
+                (sub["id"],),
+            )
+        assert await mcp_events.deliver_batch(limit=1)
+        async with store.database(True) as db:
+            await db.execute("UPDATE mcp_event_outbox SET due=0 WHERE attempts=1")
+        assert await mcp_events.deliver_batch(limit=1)
+        assert attempts == ["event", "event"]
+        async with store.database() as db:
+            assert not await store.one(db, "SELECT 1 FROM mcp_event_outbox")
 
     asyncio.run(scenario())

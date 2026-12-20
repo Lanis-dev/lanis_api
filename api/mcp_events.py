@@ -261,6 +261,8 @@ async def change_subscription(grant, method, params):
         (row["verified"] for row in recent if callback_data(row)["secret"] == secret),
         None,
     )
+    if cancelled.is_set():
+        raise RPCError(-32000, "Subscription cancelled")
     if verified is None:
         try:
             await verify(raw_url, secret, subscription_id)
@@ -587,14 +589,17 @@ async def deliver_claim(job):
             retry = str(error) in {"timeout", "connection_failed"}
         async with store.database(True) as db:
             if status == 410:
-                # A concurrent refresh may already have verified a replacement key.
-                await db.execute(
+                # Only a 410 for the current callback and claim cancels delivery.
+                deleted = await db.execute(
                     """DELETE FROM mcp_event_subscriptions WHERE id=? AND callback=? AND expires=?
                        AND EXISTS (SELECT 1 FROM mcp_event_outbox
                                    WHERE subscription_id=mcp_event_subscriptions.id
                                      AND event_id=? AND attempts=?)""",
                     (key[0], sub["callback"], sub["expires"], key[1], attempt),
                 )
+                # Retry under a refreshed configuration. The attempt guard below
+                # leaves a newer worker's claim untouched.
+                retry = deleted.rowcount == 0
             if retry and attempt < MAX_ATTEMPTS:
                 await db.execute(
                     """UPDATE mcp_event_outbox SET due=?
