@@ -455,8 +455,9 @@ async def claim_deliveries(limit, busy=()):
     async with store.database(True) as db:
         await prune(db, now)
         await db.execute(
-            "DELETE FROM mcp_event_outbox WHERE attempts>=? AND due<=?",
-            (MAX_ATTEMPTS, now),
+            """DELETE FROM mcp_event_outbox WHERE due<=? AND attempts>=?
+               AND (attempts>? OR json_extract(payload, '$._refresh_retry') IS NOT 1)""",
+            (now, MAX_ATTEMPTS, MAX_ATTEMPTS),
         )
         async with db.execute(
             """
@@ -536,6 +537,7 @@ async def deliver_claim(job):
     lock = await account_lifecycle_lock(job["user_id"])
     gate = callback_gate(job["user_id"])
     payload = json.loads(job["payload"])
+    payload.pop("_refresh_retry", None)
     # Check live access outside revocation gates. A failed manifest read leaves
     # the claim for bounded retry. Recheck session and grant under the gates.
     async with lock.shared():
@@ -588,18 +590,30 @@ async def deliver_claim(job):
             status = None
             retry = str(error) in {"timeout", "connection_failed"}
         async with store.database(True) as db:
-            if status == 410:
-                # Only a 410 for the current callback and claim cancels delivery.
-                deleted = await db.execute(
-                    """DELETE FROM mcp_event_subscriptions WHERE id=? AND callback=? AND expires=?
-                       AND EXISTS (SELECT 1 FROM mcp_event_outbox
-                                   WHERE subscription_id=mcp_event_subscriptions.id
-                                     AND event_id=? AND attempts=?)""",
-                    (key[0], sub["callback"], sub["expires"], key[1], attempt),
+            if status is None or not 200 <= status < 300:
+                current = await store.one(
+                    db,
+                    """SELECT s.callback, s.expires FROM mcp_event_subscriptions s
+                       JOIN mcp_event_outbox o ON o.subscription_id=s.id
+                       WHERE s.id=? AND o.event_id=? AND o.attempts=?""",
+                    (*key, attempt),
                 )
-                # Retry under a refreshed configuration. The attempt guard below
-                # leaves a newer worker's claim untouched.
-                retry = deleted.rowcount == 0
+                if not current:
+                    return
+                if current["callback"] != sub["callback"] or current["expires"] != sub["expires"]:
+                    # A superseded response cannot reject the refreshed callback.
+                    # Keep attempt numbers monotonic and allow at most one extra claim.
+                    if attempt == MAX_ATTEMPTS:
+                        await db.execute(
+                            """UPDATE mcp_event_outbox SET due=?, payload=json_set(payload,'$._refresh_retry',1)
+                               WHERE subscription_id=? AND event_id=? AND attempts=?""",
+                            (time.time() + 15, *key, attempt),
+                        )
+                        return
+                    retry = True
+                elif status == 410:
+                    await db.execute("DELETE FROM mcp_event_subscriptions WHERE id=?", (key[0],))
+                    return
             if retry and attempt < MAX_ATTEMPTS:
                 await db.execute(
                     """UPDATE mcp_event_outbox SET due=?

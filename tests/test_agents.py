@@ -3275,7 +3275,9 @@ def test_unchanged_native_push_poll_keeps_cache_without_mcp_subscription(environ
     asyncio.run(scenario())
 
 
-def test_mcp_stale_410_retries_event_after_callback_rotation(environment, monkeypatch):
+@pytest.mark.parametrize("status", [401, 410])
+@pytest.mark.parametrize("last_attempt", [False, True])
+def test_mcp_retries_event_after_callback_rotation(environment, monkeypatch, status, last_attempt):
     import json
 
     from api import event_webhooks, mcp_events
@@ -3292,26 +3294,35 @@ def test_mcp_stale_410_retries_event_after_callback_rotation(environment, monkey
         async def receiver(url, body, headers, *, verification=False, expires=None):
             if verification:
                 return 200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()
+            assert json.loads(body) == {}
             attempts.append(headers["webhook-id"])
             if len(attempts) == 1:
                 delivery["secret"] = "whsec_" + base64.b64encode(b"b" * 32).decode()
                 await mcp_events.change_subscription(grant, "events/subscribe", params)
-                return 410, b""
+                return status, b""
+            assert len(headers["webhook-signature"].split()) == 2
+            if last_attempt:
+                # A second rotation cannot keep extending the retry budget.
+                delivery["secret"] = "whsec_" + base64.b64encode(b"c" * 32).decode()
+                await mcp_events.change_subscription(grant, "events/subscribe", params)
+                return status, b""
             return 204, b""
 
         monkeypatch.setattr(event_webhooks, "post", receiver)
         sub = await mcp_events.change_subscription(grant, "events/subscribe", params)
+        prior = mcp_events.MAX_ATTEMPTS - 1 if last_attempt else 0
         async with store.database(True) as db:
             await db.execute(
-                "INSERT INTO mcp_event_outbox (subscription_id,event_id,payload,due) VALUES (?, 'event', '{}', 0)",
-                (sub["id"],),
+                "INSERT INTO mcp_event_outbox (subscription_id,event_id,payload,due,attempts) VALUES (?, 'event', '{}', 0, ?)",
+                (sub["id"], prior),
             )
         assert await mcp_events.deliver_batch(limit=1)
         async with store.database(True) as db:
-            await db.execute("UPDATE mcp_event_outbox SET due=0 WHERE attempts=1")
+            await db.execute("UPDATE mcp_event_outbox SET due=0 WHERE attempts=?", (prior + 1,))
         assert await mcp_events.deliver_batch(limit=1)
         assert attempts == ["event", "event"]
         async with store.database() as db:
+            assert await store.one(db, "SELECT 1 FROM mcp_event_subscriptions WHERE id=?", (sub["id"],))
             assert not await store.one(db, "SELECT 1 FROM mcp_event_outbox")
 
     asyncio.run(scenario())
