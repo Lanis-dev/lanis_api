@@ -2277,9 +2277,10 @@ async def get_vertretungsplan(
         if cached is not None:
             return cached
 
+    version = await sessions.get_cache_version(auth.user_id, "/vertretungsplan", advance=refresh)
     result = await run_in_threadpool(auth.client.vertretungsplan_get_plan, include_raw)
     if result.get("success"):
-        await sessions.set_cache(auth.user_id, "/vertretungsplan", result, params)
+        await sessions.set_cache_if_current_version(auth.user_id, "/vertretungsplan", result, params, version)
     return result
 
 

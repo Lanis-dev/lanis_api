@@ -146,6 +146,7 @@ def _class_values(value: Any) -> List[str]:
     text = _plain_text(value)
     if not text:
         return []
+    text = re.sub(r"\b([EeQq])\s+(?=\d)", r"\1", text)
     text = re.sub(r"\b(\d{1,2})\s+([A-Za-z])\b", r"\1\2", text)
     return [part.strip() for part in re.split(r"[,;/|\s]+", text) if part.strip()]
 
@@ -339,8 +340,8 @@ def _dsb_poll_slot(now: datetime | None = None) -> datetime | None:
     )
 
 
-def _is_due(state: Dict[str, Any] | None, interval_minutes: int, now: datetime) -> bool:
-    if not state or not state.get("checked_at"):
+def _is_due(state: Dict[str, Any] | None, interval_minutes: int, now: datetime, *, mcp_only=False) -> bool:
+    if not state or (state.get("mcp_only_poll") and not mcp_only) or not state.get("checked_at"):
         return True
     try:
         checked_at = datetime.fromisoformat(str(state["checked_at"]))
@@ -403,10 +404,14 @@ def _get_pending_deliveries(
 
 
 async def _record_poll_attempt(
-    user_id: str, previous_state: Dict[str, Any] | None, checked_at: datetime
+    user_id: str, previous_state: Dict[str, Any] | None, checked_at: datetime, *, mcp_only=False
 ) -> None:
     state = dict(previous_state) if isinstance(previous_state, dict) else {}
     state["checked_at"] = checked_at.isoformat()
+    if mcp_only:
+        state["mcp_only_poll"] = True
+    else:
+        state.pop("mcp_only_poll", None)
     try:
         await save_message_notification_state(user_id, state)
     except Exception as error:
@@ -692,7 +697,7 @@ async def check_user_messages(
 
     local_now = _notification_local_time(now)
     previous_state = await get_message_notification_state(user_id)
-    if not _is_due(previous_state, NOTIFICATION_POLL_INTERVAL_MINUTES, local_now):
+    if not _is_due(previous_state, NOTIFICATION_POLL_INTERVAL_MINUTES, local_now, mcp_only=user.get("mcp_only")):
         return False
 
     subscriptions = await get_push_subscriptions(user_id)
@@ -709,7 +714,7 @@ async def check_user_messages(
         result = await overlay_headers(user_id, result)
     except Exception as error:
         logger.warning("Message notification poll failed for %s: %s", user_id, error)
-        await _record_poll_attempt(user_id, previous_state, local_now)
+        await _record_poll_attempt(user_id, previous_state, local_now, mcp_only=not subscriptions)
         return False
 
     if not result.get("success"):
@@ -718,7 +723,7 @@ async def check_user_messages(
             user_id,
             result.get("error"),
         )
-        await _record_poll_attempt(user_id, previous_state, local_now)
+        await _record_poll_attempt(user_id, previous_state, local_now, mcp_only=not subscriptions)
         return False
 
     current_user = user
@@ -727,7 +732,7 @@ async def check_user_messages(
             current_user = {**user, **(await get_preferences(user_id))}
         except Exception as error:
             logger.warning("Message notification preferences read failed for %s: %s", user_id, error)
-            await _record_poll_attempt(user_id, previous_state, local_now)
+            await _record_poll_attempt(user_id, previous_state, local_now, mcp_only=not subscriptions)
             return False
         if (
             not current_user.get("enabled")
@@ -760,11 +765,13 @@ async def check_user_messages(
         )
     ]
 
-    cache_ready = True
-    if changed_ids or mcp_events.MESSAGE in user.get("mcp_events", ()):
-        cache_ready = await _invalidate_poll_cache(
+    async def invalidate_messages():
+        return await _invalidate_poll_cache(
             invalidate_cache, user_id, "/nachrichten/headers", "/nachrichten/conversation"
         )
+
+    push_changed = subscriptions and changed_ids
+    cache_ready = not push_changed or await invalidate_messages()
     if cache_ready and mcp_events.enabled():
         try:
             await mcp_events.record_poll(
@@ -772,13 +779,14 @@ async def check_user_messages(
                 {item: hashlib.sha256(revision.encode()).hexdigest()
                  for item, revision in current_snapshot.items()},
                 started_at=started_at, eligible=unread_ids,
+                before_enqueue=None if push_changed else invalidate_messages,
             )
         except aiosqlite.Error:
             logger.error("MCP message event recording failed")
 
     if not subscriptions:
         # Keep the shared polling cadence without consuming the push baseline.
-        await _record_poll_attempt(user_id, previous_state, local_now)
+        await _record_poll_attempt(user_id, previous_state, local_now, mcp_only=not subscriptions)
         return False
 
     subscriptions_by_endpoint = {
@@ -944,7 +952,7 @@ async def check_user_vertretungsplan(
     native_checked_at = None
     if native_window_open:
         local_now = _notification_local_time(now)
-        if _is_due(previous_state, NOTIFICATION_POLL_INTERVAL_MINUTES, local_now):
+        if _is_due(previous_state, NOTIFICATION_POLL_INTERVAL_MINUTES, local_now, mcp_only=user.get("mcp_only")):
             native_checked_at = local_now.isoformat()
     dsb_state = previous_state.get("dsb") or {}
     pending = previous_state.get("pending_deliveries") or dsb_state.get("pending_deliveries")
@@ -1005,7 +1013,7 @@ async def check_user_vertretungsplan(
             logger.warning("Vertretungsplan preferences read failed for %s: %s", user_id, error)
             if native_checked_at is not None:
                 await save_vertretungsplan_notification_state(
-                    user_id, {**previous_state, "checked_at": native_checked_at}
+                    user_id, {**previous_state, "checked_at": native_checked_at, "mcp_only_poll": not subscriptions}
                 )
             return False
         if not current_user.get("enabled") or not current_user.get("vertretungsplan_enabled", False):
@@ -1017,6 +1025,10 @@ async def check_user_vertretungsplan(
     next_state = dict(previous_state)
     if native_checked_at is not None:
         next_state["checked_at"] = native_checked_at
+        if subscriptions:
+            next_state.pop("mcp_only_poll", None)
+        else:
+            next_state["mcp_only_poll"] = True
     native_available = (
         native_checked_at is not None
         and plan_result.get("success")

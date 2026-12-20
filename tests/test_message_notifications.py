@@ -1658,8 +1658,8 @@ def test_dsb_observation_starts_inside_school_lock(monkeypatch):
     assert asyncio.run(lanis_api._refresh_school_dsb_plan("test")) == (123.0, {"success": False})
 
 def test_native_class_matching_normalizes_grade_padding():
-    entry = {"klasse": "08A | 09 B;10c"}
-    for label in ("8A", "09b", "10 C"):
+    entry = {"klasse": "08A | 09 B;10c", "Klasse_alt": "Q 1 / E 2"}
+    for label in ("8A", "09b", "10 C", "Q1", "E2"):
         assert notifications._entry_matches_classes(entry, [label])
     assert not notifications._entry_matches_classes(entry, ["8B"])
 
@@ -1708,6 +1708,8 @@ def test_mcp_poll_invalidates_cached_reads_before_recording(monkeypatch, with_de
         recorded = []
 
         async def record(owner, name, source, *args, **kwargs):
+            if kwargs.get("before_enqueue"):
+                assert await kwargs["before_enqueue"]()
             for path in endpoints[source]:
                 assert await cache.get_cached(owner, path, "variant") is None
             recorded.append(source)
@@ -1758,3 +1760,24 @@ def test_no_devices_clear_native_and_dsb_retries_before_early_return(monkeypatch
     save.assert_awaited_once_with("synthetic-poll", {
         "entries": {"native": "old"}, "checked_at": now.isoformat(), "dsb": {"entries": {"dsb": "old"}},
     })
+
+def test_native_read_cannot_refill_invalidated_plan(monkeypatch):
+    from api import api
+
+    async def scenario():
+        cache = api.AuthManager()
+        monkeypatch.setattr(api, "sessions", cache)
+        auth = SimpleNamespace(user_id="synthetic", client=SimpleNamespace(vertretungsplan_get_plan=None))
+        responses = iter(["old", "new"])
+
+        async def fetch(*args):
+            plan = next(responses)
+            if plan == "old":
+                await cache.invalidate_endpoint_cache(auth.user_id, "/vertretungsplan")
+            return {"success": True, "plan": plan}
+
+        monkeypatch.setattr(api, "run_in_threadpool", fetch)
+        for expected in ("old", "new", "new"):
+            assert (await api.get_vertretungsplan(auth=auth))["plan"] == expected
+
+    asyncio.run(scenario())

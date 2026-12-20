@@ -2690,6 +2690,7 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
         callbacks.append((payload, headers))
         if verification:
             return 200, json.dumps({"challenge": payload["challenge"]}).encode()
+        assert "_source" not in payload
         assert payload["eventId"] == headers["webhook-id"]
         return next(statuses), b""
 
@@ -2804,9 +2805,12 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                              for klass in ("7B", "8A") for period in range(1, portal.periods[klass] + 1)],
                 }]}
 
+            from unittest.mock import AsyncMock
+            invalidate = AsyncMock()
+
             async def poll(step):
                 when = day + timedelta(minutes=step * 15)
-                await notifications.check_user_messages(prefs, get_client, now=when)
+                await notifications.check_user_messages(prefs, get_client, now=when, invalidate_cache=invalidate)
                 await notifications.check_user_vertretungsplan(prefs, get_client, now=when, get_dsb_plan=dsb_plan)
 
             # A stale polling snapshot must not override a preference change.
@@ -2834,8 +2838,10 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             portal.periods["7B"] += 1
             await poll(1)
             assert not await mcp_events.deliver_batch(limit=1)
+            invalidate.assert_not_awaited()  # A silent baseline preserves cached bodies.
             portal.periods["8A"] += 1
             await poll(2)
+            invalidate.assert_not_awaited()  # No new messages.
             assert not await mcp_events.deliver_batch(limit=1)
             day += timedelta(minutes=15)
 
@@ -2897,14 +2903,15 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
             await poll(4)
             portal.available = True
             # Re-registering a device should deliver all three still-visible changes.
-            from unittest.mock import AsyncMock
             with monkeypatch.context() as push:
                 device = {"endpoint": "https://push.example/device"}
                 send = AsyncMock(return_value={device["endpoint"]: "delivered"})
                 push.setattr(notifications, "get_push_subscriptions", AsyncMock(return_value=[device]))
                 push.setattr(notifications, "_send_push_payloads", send)
-                await poll(5)
+                prefs["mcp_only"] = False
+                await poll(4)  # Same instant as the previous MCP-only poll.
                 assert send.await_count == 3
+                prefs["mcp_only"] = True
             assert not await mcp_events.deliver_batch(limit=1)
             portal.periods["7B"] -= 1
             await poll(6)
@@ -2917,8 +2924,19 @@ def test_mcp_event_lifecycle_with_synthetic_notification_polls(environment, monk
                 assert payload["eventId"] != first_timetable_ids[payload["data"]["change_id"]]
             assert not await mcp_events.deliver_batch(limit=1)
 
+            # A still-authorized OAuth grant cannot bypass a removed school module.
+            from api import agent_mcp
             portal.revision += 1
-            await notifications.check_user_messages(prefs, get_client, now=day + timedelta(hours=2))
+            portal.periods["7B"] += 1
+            await poll(8)
+            count = len(callbacks)
+            with monkeypatch.context() as removed:
+                removed.setattr(agent_mcp, "fetch_module_access", lambda _: {"success": True, "modules": []})
+                assert await mcp_events.deliver_batch(limit=3)
+                assert len(callbacks) == count
+            assert not await mcp_events.deliver_batch()
+            portal.revision += 1
+            await notifications.check_user_messages(prefs, get_client, now=day + timedelta(hours=2, minutes=15))
             assert await mcp_events.deliver_batch(limit=1)  # 410 cancels the subscription
             portal.revision += 1
             await notifications.check_user_messages(prefs, get_client, now=day + timedelta(hours=3))

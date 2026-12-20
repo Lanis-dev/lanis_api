@@ -310,6 +310,11 @@ without a registered push device. Poll cadence and feed availability still
 apply. For timetable events, use the own-class setting. Each subscription
 baselines silently on its first successful poll for each feed.
 
+Each delivery attempt checks the live school app manifest using the same
+access rules as the matching MCP read tool. This adds a portal request per
+attempt. A removed module drops the queued event. If the manifest cannot be
+verified, the worker retries within the existing attempt limit.
+
 LANIS stores subscriptions and pending deliveries in its auth database and
 encrypts callback URLs and signing keys with the existing credential key.
 Logging out of the last active LANIS session cancels subscriptions and queued

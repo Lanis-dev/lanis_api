@@ -342,7 +342,7 @@ async def dispatch(grant, method, params):
 
 
 async def record_poll(
-    user_id, name, source, revisions, *, started_at, eligible=None, scope=""
+    user_id, name, source, revisions, *, started_at, eligible=None, scope="", before_enqueue=None
 ):
     """Commit a per-subscription checkpoint and its outbox entries together.
 
@@ -394,6 +394,7 @@ async def record_poll(
                         )
                     )
                     payload = {
+                        "_source": source,  # Internal routing only, removed before signing.
                         "eventId": event_id,
                         "name": name,
                         "timestamp": utc_timestamp(now),
@@ -401,6 +402,10 @@ async def record_poll(
                         "cursor": None,
                     }
                     events.append((sub["id"], event_id, canonical(payload), now))
+                if events and before_enqueue:
+                    if not await before_enqueue():
+                        return
+                    before_enqueue = None
                 current = checkpoint
                 await db.executemany(
                     """INSERT OR IGNORE INTO mcp_event_outbox
@@ -445,7 +450,7 @@ async def claim_deliveries(limit, busy=()):
         async with db.execute(
             """
             SELECT * FROM (
-                SELECT o.*, s.user_id, s.grant_id,
+                SELECT o.*, s.user_id, s.grant_id, s.name,
                        ROW_NUMBER() OVER (PARTITION BY s.grant_id ORDER BY o.due, o.event_id) AS position
                 FROM mcp_event_outbox o
                 JOIN mcp_event_subscriptions s ON s.id=o.subscription_id
@@ -493,11 +498,37 @@ async def deliver_batch(limit=4, *, budget=None):
         await asyncio.gather(*active, return_exceptions=True)
 
 
+async def delivery_module_allowed(job, source):
+    from .agent_mcp import TOOL_MODULES, account_modules
+    from .api import AuthSession, sessions
+
+    user_id = job["user_id"]
+    credentials = await auth_db.get_refresh_token_by_user_id(user_id)
+    if not credentials:
+        return False
+    if job["name"] == MESSAGE:
+        tool = "lanis_messages"
+    elif source in ("native", "dsb"):
+        tool = "lanis_dsb_substitutions" if source == "dsb" else "lanis_substitutions"
+    else:
+        # Legacy queued substitutions cannot prove which feed authorized them.
+        return False
+    session = await sessions._get_or_create_schulportal_client(user_id)
+    auth = AuthSession(client=session.client, user_id=user_id, school_id=credentials["school_id"],
+                       username=credentials["username"], session_id=credentials["session_id"])
+    return TOOL_MODULES[tool] in await account_modules(auth)
+
+
 async def deliver_claim(job):
     key = job["subscription_id"], job["event_id"]
     attempt = job["attempts"] + 1
     lock = await account_lifecycle_lock(job["user_id"])
     gate = callback_gate(job["user_id"])
+    payload = json.loads(job["payload"])
+    # Check live access outside revocation gates. A failed manifest read leaves
+    # the claim for bounded retry. Recheck session and grant under the gates.
+    async with lock.shared():
+        allowed = await delivery_module_allowed(job, payload.pop("_source", None))
     async with lock.shared(), store.grant_lock(job["grant_id"]), gate.shared():
         if not await auth_db.get_refresh_token_by_user_id(job["user_id"]):
             async with store.database(True) as db:
@@ -523,12 +554,19 @@ async def deliver_claim(job):
                         "DELETE FROM mcp_event_subscriptions WHERE id=?", (key[0],)
                     )
             return
+        if not allowed:
+            async with store.database(True) as db:
+                await db.execute(
+                    "DELETE FROM mcp_event_outbox WHERE subscription_id=? AND event_id=? AND attempts=?",
+                    (*key, attempt),
+                )
+            return
         callback = callback_data(sub)
         keys = [callback["secret"]]
         if callback.get("rotation_until", 0) > time.time():
             keys.append(callback["old_secret"])
         body, headers = webhooks.signed_post(
-            key[1], key[0], json.loads(job["payload"]), keys
+            key[1], key[0], payload, keys
         )
         try:
             status, _ = await webhooks.post(
