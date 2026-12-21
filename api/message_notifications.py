@@ -14,7 +14,7 @@ import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from html import unescape
 from typing import Any, Awaitable, Callable, Dict, List, Tuple
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -800,6 +800,27 @@ async def check_user_messages(
     return bool(changed_ids)
 
 
+def _format_plan_body(body: str, today: date) -> str:
+    raw, separator, details = body.partition(" · ")
+    for pattern in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            day = datetime.strptime(raw, pattern).date()
+            break
+        except ValueError:
+            continue
+    else:
+        return body
+
+    offset = (day - today).days
+    labels = {-2: "Vorgestern", -1: "Gestern", 0: "Heute", 1: "Morgen", 2: "Übermorgen"}
+    if 3 <= offset <= 6:
+        weekdays = ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag")
+        label = weekdays[day.weekday()]
+    else:
+        label = labels.get(offset, day.strftime("%d.%m.%Y"))
+    return label + separator + details
+
+
 async def _deliver_plan_updates(
     user_id: str,
     previous_state: Dict[str, Any],
@@ -808,6 +829,7 @@ async def _deliver_plan_updates(
     summaries: Dict[str, str],
     subscriptions: List[Dict[str, Any]],
     *,
+    today: date,
     dsb: bool = False,
     invalidate_cache: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> Tuple[Dict[str, Any], bool]:
@@ -847,8 +869,12 @@ async def _deliver_plan_updates(
         for endpoint in subscriptions_by_endpoint:
             pending_deliveries[endpoint] = [payload]
 
+    # Keep the original date in the queue so retries reflect the delivery day.
     deliveries = {
-        endpoint: (subscriptions_by_endpoint[endpoint], queued[-1])
+        endpoint: (
+            subscriptions_by_endpoint[endpoint],
+            {**queued[-1], "body": _format_plan_body(queued[-1]["body"], today)},
+        )
         for endpoint, queued in pending_deliveries.items()
         if queued
     }
@@ -973,6 +999,7 @@ async def check_user_vertretungsplan(
             return False
 
     scope = _vertretungsplan_scope(current_user, own_class)
+    today = _notification_local_time(now).date()
     native_changed = dsb_changed = False
     if native_available:
         snapshot, details = build_vertretungsplan_snapshot(plan_result, current_user, own_class)
@@ -983,7 +1010,7 @@ async def check_user_vertretungsplan(
             for entry_id, detail in details.items()
         }
         native_state, native_changed = await _deliver_plan_updates(
-            user_id, previous_state, scope, snapshot, summaries, subscriptions,
+            user_id, previous_state, scope, snapshot, summaries, subscriptions, today=today,
             invalidate_cache=invalidate_cache,
         )
         next_state.pop("pending_deliveries", None)
@@ -999,7 +1026,7 @@ async def check_user_vertretungsplan(
         }
         next_state["dsb"], dsb_changed = await _deliver_plan_updates(
             user_id, previous_state.get("dsb") or {}, scope, snapshot, summaries,
-            subscriptions, dsb=True,
+            subscriptions, today=today, dsb=True,
         )
 
     await save_vertretungsplan_notification_state(user_id, next_state)

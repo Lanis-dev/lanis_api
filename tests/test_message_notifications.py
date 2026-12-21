@@ -723,6 +723,20 @@ def test_scheduler_delivers_dsb_changes_even_when_native_plan_is_unavailable(mon
     assert payload["url"] == "/dsb"
     assert "DSBmobile" in payload["title"]
     assert "Raum 202" in payload["body"]
+    assert payload["body"].startswith("Heute · ")
+
+
+def test_plan_push_dates():
+    today = datetime(2026, 12, 21).date()
+    for raw, label in [
+        ("20.12.2026", "Gestern"),
+        ("2026-12-22", "Morgen"),
+        ("2026-12-23", "Übermorgen"),
+        ("2026-12-24", "Donnerstag"),
+        ("2026-12-28", "28.12.2026"),
+        ("10B", "10B"),
+    ]:
+        assert notifications._format_plan_body(raw + " · Raum 202", today) == label + " · Raum 202"
 
 
 def test_scheduler_passes_dsb_loader_once_per_five_minute_berlin_slot(monkeypatch):
