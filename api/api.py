@@ -538,6 +538,8 @@ class TimetablePreferencesRequest(BaseModel):
     show_substitutions: Optional[bool] = None
     show_homework: Optional[bool] = None
     show_exams: Optional[bool] = None
+    # None means unanswered, zero means a full day, positive values are the last period.
+    pre_break_dismissal: Optional[int] = Field(None, strict=True, ge=0, le=12)
     class_colors: Optional[Dict[str, str]] = None
 
     @field_validator("class_colors")
@@ -2589,6 +2591,9 @@ async def update_account_preferences(
         if hasattr(payload, "model_dump")
         else payload.dict(exclude_none=True)
     )
+    # Explicit null resets the cutoff. Omitted fields leave the saved value intact.
+    if payload.timetable and "pre_break_dismissal" in payload.timetable.model_fields_set:
+        updates.setdefault("timetable", {})["pre_break_dismissal"] = payload.timetable.pre_break_dismissal
     dashboard = updates.get("dashboard")
     if isinstance(dashboard, dict):
         for field in ("pinned_modules", "hidden_modules", "module_order"):
