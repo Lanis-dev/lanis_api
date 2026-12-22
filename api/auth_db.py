@@ -135,7 +135,7 @@ DEFAULT_USER_PREFERENCES: Dict[str, Any] = {
         "show_substitutions": True,
         "show_homework": True,
         "show_exams": True,
-        "pre_break_dismissal": "ask",
+        "pre_break_dismissal": None,
         "class_colors": {},
     },
     "homework": {
