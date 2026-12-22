@@ -538,6 +538,7 @@ class TimetablePreferencesRequest(BaseModel):
     show_substitutions: Optional[bool] = None
     show_homework: Optional[bool] = None
     show_exams: Optional[bool] = None
+    pre_break_dismissal: Optional[Literal["ask", "regular", "third"]] = None
     class_colors: Optional[Dict[str, str]] = None
 
     @field_validator("class_colors")

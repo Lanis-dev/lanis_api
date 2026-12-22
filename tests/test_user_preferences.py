@@ -321,6 +321,7 @@ def test_timetable_visibility_preferences_persist_independently(tmp_path, monkey
     assert defaults["timetable"] == {
         "view_mode": "rolling", "layout_mode": "cards",
         "show_homework": True, "show_exams": True, "show_substitutions": True,
+        "pre_break_dismissal": "ask",
         "class_colors": {},
     }
 
@@ -328,6 +329,7 @@ def test_timetable_visibility_preferences_persist_independently(tmp_path, monkey
         {"show_substitutions": False},
         {"show_homework": False},
         {"show_exams": False},
+        {"pre_break_dismissal": "third"},
         {"view_mode": "week"},
         {"layout_mode": "compact"},
         {"class_colors": {"course:math-1": "#2563EB"}},
@@ -339,6 +341,7 @@ def test_timetable_visibility_preferences_persist_independently(tmp_path, monkey
     assert loaded["timetable"] == {
         "view_mode": "week", "layout_mode": "compact",
         "show_homework": False, "show_exams": False, "show_substitutions": False,
+        "pre_break_dismissal": "third",
         "class_colors": {"course:math-1": "#2563eb"},
     }
 
@@ -348,6 +351,7 @@ def test_timetable_visibility_preferences_persist_independently(tmp_path, monkey
     assert result["preferences"]["timetable"] == {
         "view_mode": "week", "layout_mode": "compact",
         "show_homework": False, "show_exams": True, "show_substitutions": False,
+        "pre_break_dismissal": "third",
         "class_colors": {"course:math-1": "#2563eb"},
     }
 
@@ -449,3 +453,18 @@ def test_homework_orange_survives_preferences_round_trip(tmp_path, monkeypatch):
     assert saved['homework']['completed_display'] == 'hidden'
     saved = asyncio.run(auth_db.save_user_preferences(user_id, {'homework': {'hide_completed_in_overview': False}}))
     assert saved['homework']['completed_display'] == 'green'
+
+
+def test_pre_break_dismissal_choices_and_account_isolation(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth_db, "DB_PATH", str(tmp_path / "auth.db"))
+    asyncio.run(auth_db.initialize())
+    session = SimpleNamespace(user_id="5201:student")
+    for choice in ("regular", "third", "ask"):
+        patch = UserPreferencesRequest(timetable={"pre_break_dismissal": choice})
+        asyncio.run(update_account_preferences(patch, session))
+        prefs, _ = asyncio.run(auth_db.get_user_preferences(session.user_id))
+        assert prefs["timetable"]["pre_break_dismissal"] == choice
+        other, _ = asyncio.run(auth_db.get_user_preferences("5202:student"))
+        assert other["timetable"]["pre_break_dismissal"] == "ask"
+    with pytest.raises(ValidationError):
+        TimetablePreferencesRequest(pre_break_dismissal="always")
