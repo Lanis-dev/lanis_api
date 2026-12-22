@@ -459,13 +459,13 @@ def test_pre_break_dismissal_choices_and_account_isolation(tmp_path, monkeypatch
     monkeypatch.setattr(auth_db, "DB_PATH", str(tmp_path / "auth.db"))
     asyncio.run(auth_db.initialize())
     session = SimpleNamespace(user_id="5201:student")
-    for choice in (3, 6, None):
+    for choice in (3, 6, 0, None):
         patch = UserPreferencesRequest(timetable={"pre_break_dismissal": choice})
         asyncio.run(update_account_preferences(patch, session))
         prefs, _ = asyncio.run(auth_db.get_user_preferences(session.user_id))
         assert prefs["timetable"]["pre_break_dismissal"] == choice
         other, _ = asyncio.run(auth_db.get_user_preferences("5202:student"))
         assert other["timetable"]["pre_break_dismissal"] is None
-    for invalid in ("regular", 0, 13, True):
+    for invalid in ("regular", -1, 13, True):
         with pytest.raises(ValidationError):
             TimetablePreferencesRequest(pre_break_dismissal=invalid)
