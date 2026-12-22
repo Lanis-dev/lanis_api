@@ -203,3 +203,19 @@ def test_plan_fetch_isolated_from_portal_observation(monkeypatch, failure):
         assert facts.unavailable and not facts.security_failure
     finally:
         observation.reset(reset)
+
+
+def test_day_message_keeps_period_range_and_date_when_filtered() -> None:
+    from schulportal_hessen.external.dsb.api import _filter_tables_by_klasse, _parse_plan_tables
+
+    html = """
+    <div class="mon_title">22.12.2026 Dienstag, Woche A (Seite 1 / 2)</div>
+    <table>
+      <tr><th colspan="2">Nachrichten zum Tag</th></tr>
+      <tr><td>Unterrichtsfrei</td><td>4-12 Std.</td></tr>
+    </table>
+    """
+    tables = _parse_plan_tables(html)["tables"]
+    [message] = _filter_tables_by_klasse(tables, "10B")
+    assert message["date"] == "2026-12-22"
+    assert message["rows"] == [{"Nachrichten zum Tag": "Unterrichtsfrei 4-12 Std."}]

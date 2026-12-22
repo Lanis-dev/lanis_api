@@ -175,6 +175,10 @@ def _parse_last_updated(html: str) -> Optional[datetime.datetime]:
     return max(timestamps, default=None)
 
 
+def _is_day_message(headers: List[str]) -> bool:
+    return len(headers) == 1 and " ".join(headers[0].split()).casefold() == "nachrichten zum tag"
+
+
 def _parse_table(table: Any) -> Dict[str, Any]:
     header_cells = [cell for cell in table.find_all("th") if cell.find_parent("table") is table]
     headers = (
@@ -192,6 +196,9 @@ def _parse_table(table: Any) -> Dict[str, Any]:
         values = [cell.get_text(" ", strip=True) for cell in cells]
         if not any(values):
             continue
+        # DSB uses one spanning header for the message and its period range.
+        if _is_day_message(headers):
+            values = [" ".join(value for value in values if value)]
         if headers and len(headers) == len(values):
             rows.append(dict(zip(headers, values)))
         else:
@@ -244,7 +251,7 @@ def _parse_plan_tables(html: str) -> Dict[str, Any]:
             re.search(r"\bKlasse(?:n|\(n\))?\b", headers, re.IGNORECASE)
             or re.search(r"\bKlasse(?:n|\(n\))?\b", caption, re.IGNORECASE)
         )
-        if not parsed.get("date") and is_class_table:
+        if not parsed.get("date") and (is_class_table or _is_day_message(parsed["headers"])):
             # Several class tables may belong to one day heading; pair by
             # document position, not by consuming one date per table.
             heading = table.find_previous("div", class_="mon_title")
@@ -653,6 +660,9 @@ def _filter_tables_by_klasse(tables: List[Dict], klasse: str) -> List[Dict]:
     for table in tables:
         rows = table.get("rows", [])
         if not rows:
+            continue
+        if _is_day_message(table.get("headers", [])):
+            filtered.append(table)
             continue
         filtered_rows = []
         for row in rows:
