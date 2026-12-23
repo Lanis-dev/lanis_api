@@ -388,6 +388,33 @@ def nachrichten_search_recipients(self, query: str) -> Dict[str, Any]:
         return {"success": False, "error": f"Failed to search recipients: {str(e)}"}
 
 
+def _parse_send_response(response, *, reply: bool) -> Dict[str, Any]:
+    result = response.json()
+    failure = {
+        "success": False,
+        "error": "Reply failed" if reply else "Message sending failed",
+        "details": result,
+    }
+    if response.status_code != 200 or not isinstance(result, dict):
+        return failure
+
+    # SPH now returns the conversation ID in data for new messages and null for replies.
+    if "status" in result:
+        if result["status"] != 200 or result.get("back") is False:
+            return failure
+        message_id = result.get("data")
+        if not reply and (not isinstance(message_id, str) or not message_id.strip()):
+            return failure
+    elif result.get("back") is True:
+        message_id = result.get("id")
+    else:
+        return failure
+
+    if reply:
+        return {"success": True, "details": result}
+    return {"success": True, "message_id": message_id}
+
+
 @observe("schulportal_hessen.applets.nachrichten.api.nachrichten_send_message")
 def nachrichten_send_message(self, message_data: Dict[str, Any]) -> Dict[str, Any]:
     """
@@ -452,19 +479,7 @@ def nachrichten_send_message(self, message_data: Dict[str, Any]) -> Dict[str, An
             },
         )
 
-        result = response.json()
-
-        if result.get("back") is True:
-            return {
-                "success": True,
-                "message_id": result.get("id"),
-            }
-        else:
-            return {
-                "success": False,
-                "error": "Message sending failed",
-                "details": result,
-            }
+        return _parse_send_response(response, reply=False)
 
     except Exception as e:
         return {"success": False, "error": f"Failed to send message: {str(e)}"}
@@ -515,15 +530,7 @@ def nachrichten_reply_message(
             },
         )
 
-        response.raise_for_status()
-
-        result = response.json()
-
-        # Portal typically returns {'back': True, ...} on success
-        if result.get("back") is True:
-            return {"success": True, "details": result}
-        else:
-            return {"success": False, "error": "Reply failed", "details": result}
+        return _parse_send_response(response, reply=True)
 
     except Exception as e:
         return {"success": False, "error": f"Failed to send reply: {str(e)}"}
