@@ -330,12 +330,13 @@ def meinunterricht_get_course(
                 # Extract date and hours
                 date_cell = row.find("td")
                 if date_cell:
-                    date_text = date_cell.get_text(separator="\n")
-                    parts = date_text.split("\n")
-                    if len(parts) >= 1:
-                        entry["date"] = parts[0].strip()
-                    if len(parts) >= 2:
-                        entry["hours"] = parts[1].strip()
+                    # A whitespace node before SPH's empty date anchor shifts
+                    # the date into the period field when split on newlines.
+                    parts = list(date_cell.stripped_strings)
+                    if parts:
+                        entry["date"] = parts[0]
+                    if len(parts) > 1:
+                        entry["hours"] = " ".join(parts[1:])
 
                 # Extract topic (thema)
                 thema_tag = row.find("b")
@@ -503,7 +504,7 @@ def _normalise_attendance_label(value: Any) -> str:
 
 def _parse_attendance_count(value: Any, label: str = "") -> Optional[float]:
     # SPH appends incident and minute totals to the displayed lateness count.
-    if label == "verspätet":
+    if label in {"verspätet", "schuldlos verspätet", "früher gehend"}:
         value = re.sub(r"\s*\(\d+x,\s*insg\.\s*\d+\s*min\)\s*$", "", str(value))
     match = re.fullmatch(
         r"(\d+(?:[.,]\d+)?)\s*(?:Stunden?|Std\.?)?",
@@ -514,6 +515,20 @@ def _parse_attendance_count(value: Any, label: str = "") -> Optional[float]:
         return None
     number = float(match.group(1).replace(",", "."))
     return int(number) if number.is_integer() else number
+
+
+def normalize_attendance_summary(raw: Any) -> Dict[str, float]:
+    """Only return a summary when every label and count can be interpreted."""
+    summary: Dict[str, float] = {}
+    if not isinstance(raw, dict):
+        return {}
+    for raw_label, raw_count in raw.items():
+        label = _normalise_attendance_label(raw_label)
+        count = _parse_attendance_count(raw_count, label)
+        if not label or "u2fsdgvkx1" in label or count is None:
+            return {}
+        summary[label] = summary.get(label, 0) + count
+    return summary
 
 
 def _attendance_cell(self, cell: Any) -> str:
@@ -638,25 +653,12 @@ def meinunterricht_get_attendance_overview(self) -> Dict[str, Any]:
                 failed_course_count += 1
                 continue
 
-            summary: Dict[str, float] = {}
             raw_summary = course.get("attendance_summary", {})
             # A course with no recorded attendance is not a loading failure.
             if raw_summary == {}:
                 continue
-            parse_failed = not isinstance(raw_summary, dict)
-            if isinstance(raw_summary, dict):
-                for raw_label, raw_count in raw_summary.items():
-                    label = _normalise_attendance_label(raw_label)
-                    count = _parse_attendance_count(raw_count, label)
-                    if not label or "u2fsdgvkx1" in label:
-                        parse_failed = True
-                        continue
-                    if count is None:
-                        parse_failed = True
-                        continue
-                    summary[label] = summary.get(label, 0) + count
-
-            if parse_failed or not summary:
+            summary = normalize_attendance_summary(raw_summary)
+            if not summary:
                 failed_course_count += 1
                 continue
 

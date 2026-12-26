@@ -636,3 +636,94 @@ def test_timetable_exam_failure_keeps_lessons_and_allows_retry(monkeypatch):
         assert "exams_error" not in result
 
     asyncio.run(scenario())
+
+
+def test_attendance_history_selective_read_cache_and_retry(monkeypatch):
+    class Client:
+        calls = []
+        summary_calls = 0
+
+        def meinunterricht_get_attendance_overview(self):
+            self.summary_calls += 1
+            return {
+                "success": True,
+                "course_count": 3,
+                "courses": [
+                    {"course_id": "1", "attendance_summary": {"anwesend": 2}},
+                    {"course_id": "2", "attendance_summary": {"unentschuldigt": 1}},
+                ],
+            }
+
+        def meinunterricht_get_overview(self):
+            return {"success": True, "courses": [{"book_id": "3"}]}
+
+        def meinunterricht_get_course(self, course_id):
+            self.calls.append(course_id)
+            if len(self.calls) == 1:
+                return {"success": False}
+            return {"success": True, "attendance_summary": {"Anwesend": "1"}, "entries": [{
+                "entry_id": "e", "date": "10.11.2026", "hours": "2. Stunde",
+                "attendance": "unentschuldigt" if course_id == "2" else "anwesend",
+            }]}
+
+    async def scenario():
+        client = Client()
+        auth = AuthSession(client=client, user_id="u", school_id="s", username="a")
+        manager = AuthManager()
+        monkeypatch.setattr(api_module, "sessions", manager)
+        read = api_module.meinunterricht_attendance_history
+        await manager.set_cache("u", "/meinunterricht/course", {
+            "success": True, "attendance_summary": {"Anwesend": "1"}, "entries": [{"attendance": "anwesend"}],
+        }, api_module._make_param_key({"course_id": "3"}))
+        partial = await read(auth=auth)
+        assert partial["coverage"]["incomplete_courses"] == 1
+        assert client.calls == ["2"]
+        result = await read(auth=auth)
+        assert result["entries"][0]["status"] == "unexcused"
+        assert result["coverage"]["checked_courses"] == 3
+        assert await read(auth=auth) == result
+        assert client.calls == ["2", "2"]
+        assert await read(refresh_courses=True, auth=auth) == result
+        assert client.summary_calls == 1
+        assert sorted(client.calls[2:]) == ["2", "3"]
+        assert await read(refresh=True, auth=auth) == result
+        assert client.summary_calls == 2
+        assert sorted(client.calls[4:]) == ["2", "3"]
+        assert await manager.get_cached("other", "/meinunterricht/attendance/history") is None
+
+    asyncio.run(scenario())
+
+
+def test_recovered_course_requires_a_matching_summary_before_caching(monkeypatch):
+    class Client:
+        def meinunterricht_get_attendance_overview(self):
+            return {"success": True, "course_count": 1, "courses": []}
+
+        def meinunterricht_get_overview(self):
+            return {"success": True, "courses": [{"book_id": "42"}]}
+
+        def meinunterricht_get_course(self, course_id):
+            return {
+                "success": True, "attendance_summary": self.summary,
+                "entries": [{"date": "10.11.2026", "hours": "2. Stunde",
+                             "attendance": "unentschuldigt"}],
+            }
+
+    async def scenario():
+        client = Client()
+        auth = AuthSession(client=client, user_id="u", school_id="s", username="a")
+        manager = AuthManager()
+        monkeypatch.setattr(api_module, "sessions", manager)
+        path = "/meinunterricht/attendance/history"
+        for summary in [None, {}, {"Unentschuldigt": "?"}, {"Unentschuldigt": "5 Stunden"}]:
+            client.summary = summary
+            result = await api_module.meinunterricht_attendance_history(auth=auth)
+            assert len(result["entries"]) == 1
+            assert result["coverage"]["incomplete_courses"] == 1
+            assert await manager.get_cached("u", path) is None
+        client.summary = {" Unentschuldigt ": "1 Stunde"}
+        result = await api_module.meinunterricht_attendance_history(auth=auth)
+        assert result["coverage"]["checked_courses"] == 1
+        assert await manager.get_cached("u", path) == result
+
+    asyncio.run(scenario())
