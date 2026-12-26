@@ -72,3 +72,97 @@ def test_module_listing_does_not_consume_oauth_flow():
     original = 'https://start.schulportal.hessen.de/index.php?a=f&e=t108-1'
     assert client._resolve_direct_url(original) == original
     assert client.session.get.call_count == 1
+
+
+def make_android_client():
+    from requests import Session
+
+    client = SimpleNamespace(session=Session())
+    for name, domain, options in [
+        ("sid", ".schulportal.hessen.de", {}),
+        ("i", "start.schulportal.hessen.de", {}),
+        ("SPH-Session", ".hessen.de", {"rest": {"SameSite": "None"}}),
+        ("sph-login-upstream", ".hessen.de", {}),
+        ("sid", ".example.com", {}),
+        ("arbitrary", ".hessen.de", {}),
+        ("sid", ".schulportal.hessen.de", {"path": "/private"}),
+    ]:
+        client.session.cookies.set(name, "value", domain=domain, secure=True, **options)
+    return client
+
+
+def test_android_launch_scopes_sph_cookies_to_the_hosts_that_need_them():
+    from api.app_launch import android_launch_session
+
+    client = make_android_client()
+    url = "https://start.schulportal.hessen.de/index.php?a=f&e=t108-1"
+    result = android_launch_session(client, url)
+    assert result["url"] == url
+    assert {(c["name"], c["origin"], c["same_site"]) for c in result["cookies"]} == {
+        ("sid", "https://start.schulportal.hessen.de", "Lax"),
+        ("i", "https://start.schulportal.hessen.de", "Lax"),
+        ("SPH-Session", "https://login.schulportal.hessen.de", "None"),
+        ("sph-login-upstream", "https://login.schulportal.hessen.de", "Lax"),
+    }
+
+
+@pytest.mark.parametrize("url", [
+    "https://start.schulportal.hessen.de.example.com/",
+    "https://user@start.schulportal.hessen.de/",
+    "http://start.schulportal.hessen.de/",
+    "https://start.schulportal.hessen.de:8443/",
+])
+def test_android_launch_rejects_non_portal_url(url):
+    from api.app_launch import android_launch_session
+
+    with pytest.raises(ValueError, match="Invalid portal launch URL"):
+        android_launch_session(make_android_client(), url)
+
+
+def test_android_launch_rejects_expired_and_malformed_session_cookies():
+    from requests import Session
+    from api.app_launch import android_launch_session
+
+    session = Session()
+    session.cookies.set("sid", "expired", domain=".schulportal.hessen.de", secure=True, expires=1)
+    session.cookies.set("SPH-Session", "bad; Domain=hessen.de", domain=".hessen.de", secure=True)
+    with pytest.raises(ValueError, match="No active portal session cookies"):
+        android_launch_session(
+            SimpleNamespace(session=session), "https://start.schulportal.hessen.de/"
+        )
+
+
+def test_android_route_requires_app_origin_and_returns_uncached_json(monkeypatch):
+    import asyncio
+    import json
+    from unittest.mock import AsyncMock
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    import api.api as routes
+
+    client = make_android_client()
+    client.BASE_START_URL = "https://start.schulportal.hessen.de"
+    client.get_apps = Mock(return_value={"success": True, "data": {"entrys": [
+        {"Name": "bettermarks", "link": "index.php?a=f&e=t108-1"},
+    ]}})
+    client.session.get = Mock(side_effect=AssertionError("OAuth must run in WebView"))
+    session = SimpleNamespace(client=client, school_id="test", username="test")
+    auth = AsyncMock(return_value=session)
+    metrics = AsyncMock()
+    monkeypatch.setattr(routes, "client_dependency", auth)
+    monkeypatch.setattr(routes.user_metrics_db, "record_module_open", metrics)
+    payload = routes.AndroidAppLaunchRequest(name="Bettermarks")
+    browser = Request({"type": "http", "headers": [(b"origin", b"https://lanis.arg-server.de")]})
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(routes.android_app_launch(payload, browser, "test"))
+    assert error.value.status_code == 403
+    auth.assert_not_called()
+
+    android = Request({"type": "http", "headers": [(b"origin", b"https://localhost")]})
+    result = asyncio.run(routes.android_app_launch(payload, android, "test"))
+    auth.assert_awaited_once_with(android, "test")
+    metrics.assert_awaited_once_with("test", "test", "bettermarks")
+    assert result.headers["cache-control"] == "private, no-store"
+    assert result.headers["referrer-policy"] == "no-referrer"
+    assert json.loads(result.body)["url"] == "https://start.schulportal.hessen.de/index.php?a=f&e=t108-1"
+    client.session.get.assert_not_called()
