@@ -190,7 +190,7 @@ def test_attendance_overview_combines_course_summaries(monkeypatch) -> None:
     monkeypatch.setattr(
         mein_unterricht_api,
         "meinunterricht_get_overview",
-        lambda _client: {
+        lambda _client, **_kwargs: {
             "success": True,
             "entries": [
                 {"book_id": "1", "name": "Mathe", "teacher_short": "MW"},
@@ -247,7 +247,7 @@ def test_attendance_overview_enumerates_course_folders_without_recent_entries(mo
     monkeypatch.setattr(
         mein_unterricht_api,
         "meinunterricht_get_overview",
-        lambda _client: {
+        lambda _client, **_kwargs: {
             "success": True,
             "entries": [{"book_id": "1", "name": "Mathe"}],
             "courses": [
@@ -279,7 +279,7 @@ def test_attendance_overview_marks_unparseable_summaries_as_failed(monkeypatch) 
     monkeypatch.setattr(
         mein_unterricht_api,
         "meinunterricht_get_overview",
-        lambda _client: {
+        lambda _client, **_kwargs: {
             "success": True,
             "courses": [{"book_id": "1", "name": "Mathe"}],
             "entries": [],
@@ -375,7 +375,7 @@ def test_course_does_not_return_ciphertext_when_summary_decryption_fails():
 def test_attendance_overview_does_not_report_empty_course_as_failed(monkeypatch):
     monkeypatch.setattr(
         mein_unterricht_api, "meinunterricht_get_overview",
-        lambda _client: {"success": True, "courses": [{"book_id": "42"}]},
+        lambda _client, **_kwargs: {"success": True, "courses": [{"book_id": "42"}]},
     )
     monkeypatch.setattr(
         mein_unterricht_api, "meinunterricht_get_course",
@@ -456,3 +456,69 @@ def test_overview_login_page_is_not_an_empty_course_list():
     assert len(calls) == 1
     assert result["success"] is False
     assert result["status_code"] == 401
+
+
+def test_attendance_reads_overview_without_course_requests():
+    class OverviewSession:
+        calls = 0
+
+        def get(self, url):
+            self.calls += 1
+            response = FakeResponse()
+            response.text = """
+            <div id="anwesend"><table>
+              <thead><th>Kurs</th><th>Lehrkraft</th><th>Anwesend</th><th>Verspätet</th></thead>
+              <tbody>
+                <tr><td><a href="?a=sus_view&id=12">Mathe</a></td>
+                  <td><span title="Frau Test">FT</span></td>
+                  <td><encoded>example</encoded></td><td>1 (1x, insg. 5 min)</td></tr>
+                <tr><td><a href="?a=sus_view&id=2">Sport</a></td>
+                  <td></td><td>0</td><td></td></tr>
+              </tbody>
+            </table></div>"""
+            return response
+
+    class OverviewCryptor:
+        def decrypt(self, value):
+            assert value == "example"
+            return '12<div class="hidden hidden_encoded">999</div>'
+
+    client = FakeClient()
+    client.session = OverviewSession()
+    client.cryptor = OverviewCryptor()
+    result = meinunterricht_get_attendance_overview(client)
+    assert client.session.calls == 1
+    assert result["totals"] == {"anwesend": 12, "verspätet": 1}
+    assert result["courses"][0]["teacher_full"] == "Frau Test"
+    assert result["courses"][1]["attendance_summary"] == {"anwesend": 0}
+    assert "attendance_by_id" not in meinunterricht_get_overview(client)
+
+
+def test_attendance_only_fetches_missing_or_unreadable_courses():
+    calls = []
+
+    class PartialSession:
+        def get(self, url, params=None):
+            response = FakeResponse()
+            if params:
+                calls.append(params["id"])
+                response.text = """<div id="attendanceTable"><table>
+                    <tr><td>Anwesend</td><td>3</td></tr></table></div>"""
+            else:
+                response.text = """
+                <a href="?a=sus_view&id=3">Chemie</a>
+                <div id="anwesend"><table>
+                  <thead><tr><th>Kurs</th><th>Lehrkraft</th><th>Anwesend</th></tr></thead>
+                  <tbody>
+                    <tr><td><a href="?a=sus_view&id=1">Mathe</a></td><td></td><td>2</td></tr>
+                    <tr><td><a href="?a=sus_view&id=2">Sport</a></td><td></td><td>?</td></tr>
+                  </tbody>
+                </table></div>"""
+            return response
+
+    client = FakeClient()
+    client.session = PartialSession()
+    result = meinunterricht_get_attendance_overview(client)
+    assert sorted(calls) == ["2", "3"]
+    assert result["totals"] == {"anwesend": 8}
+    assert result["failed_course_count"] == 0
