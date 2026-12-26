@@ -517,6 +517,20 @@ def _parse_attendance_count(value: Any, label: str = "") -> Optional[float]:
     return int(number) if number.is_integer() else number
 
 
+def normalize_attendance_summary(raw: Any) -> Dict[str, float]:
+    """Only return a summary when every label and count can be interpreted."""
+    summary: Dict[str, float] = {}
+    if not isinstance(raw, dict):
+        return {}
+    for raw_label, raw_count in raw.items():
+        label = _normalise_attendance_label(raw_label)
+        count = _parse_attendance_count(raw_count, label)
+        if not label or "u2fsdgvkx1" in label or count is None:
+            return {}
+        summary[label] = summary.get(label, 0) + count
+    return summary
+
+
 def _attendance_cell(self, cell: Any) -> str:
     from bs4 import BeautifulSoup
 
@@ -639,25 +653,12 @@ def meinunterricht_get_attendance_overview(self) -> Dict[str, Any]:
                 failed_course_count += 1
                 continue
 
-            summary: Dict[str, float] = {}
             raw_summary = course.get("attendance_summary", {})
             # A course with no recorded attendance is not a loading failure.
             if raw_summary == {}:
                 continue
-            parse_failed = not isinstance(raw_summary, dict)
-            if isinstance(raw_summary, dict):
-                for raw_label, raw_count in raw_summary.items():
-                    label = _normalise_attendance_label(raw_label)
-                    count = _parse_attendance_count(raw_count, label)
-                    if not label or "u2fsdgvkx1" in label:
-                        parse_failed = True
-                        continue
-                    if count is None:
-                        parse_failed = True
-                        continue
-                    summary[label] = summary.get(label, 0) + count
-
-            if parse_failed or not summary:
+            summary = normalize_attendance_summary(raw_summary)
+            if not summary:
                 failed_course_count += 1
                 continue
 

@@ -3673,6 +3673,7 @@ async def meinunterricht_attendance_history(
     auth: AuthSession = Depends(client_dependency),
     refresh_courses: bool = False,
 ) -> Dict[str, object]:
+    from schulportal_hessen.applets.mein_unterricht.api import normalize_attendance_summary
     from schulportal_hessen.applets.mein_unterricht.history import needs_history, parse_history
 
     path = "/meinunterricht/attendance/history"
@@ -3707,7 +3708,10 @@ async def meinunterricht_attendance_history(
             )
             if course is None:
                 course = await run_in_threadpool(auth.client.meinunterricht_get_course, course_id)
-            return parse_history(course_id, course, summary)
+            if not summary:
+                summary = normalize_attendance_summary(course.get("attendance_summary"))
+            entries, partial = parse_history(course_id, course, summary)
+            return entries, partial or not summary
 
     results = await asyncio.gather(*(read_course(k, v) for k, v in summaries.items()))
     total = max(overview["course_count"], len(results))
