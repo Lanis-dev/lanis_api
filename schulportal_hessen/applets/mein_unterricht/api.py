@@ -86,7 +86,7 @@ def _extract_course_folders(soup: Any) -> List[Dict[str, Any]]:
 
 
 @observe("schulportal_hessen.applets.mein_unterricht.api.meinunterricht_get_overview")
-def meinunterricht_get_overview(self) -> Dict[str, Any]:
+def meinunterricht_get_overview(self, *, include_attendance: bool = False) -> Dict[str, Any]:
     """
     Fetch "mein Unterricht" overview page with current entries
 
@@ -208,13 +208,16 @@ def meinunterricht_get_overview(self) -> Dict[str, Any]:
 
             entries.append(entry)
 
-        return {
+        result = {
             "success": True,
             "entries": entries,
             "entry_count": len(entries),
             "courses": courses,
             "course_count": len(courses),
         }
+        if include_attendance:
+            result["attendance_by_id"] = _overview_attendance(self, soup)
+        return result
 
     except Exception as e:
         return {"success": False, "error": f"Failed to fetch mein Unterricht: {str(e)}"}
@@ -473,18 +476,7 @@ def meinunterricht_get_course(
             for row in attendance_table.find_all("tr"):
                 cells = row.find_all("td")
                 if len(cells) >= 2:
-                    values = []
-                    for cell in cells[:2]:
-                        for encoded in cell.find_all("encoded"):
-                            decrypted = self.cryptor.decrypt(encoded.get_text(strip=True))
-                            encoded.replace_with(BeautifulSoup(decrypted, "html.parser"))
-                        for hidden in cell.select(".hidden, [hidden]"):
-                            hidden.decompose()
-                        value = cell.get_text(" ", strip=True)
-                        if "u2fsdgvkx1" in value.casefold():
-                            raise ValueError("Attendance summary could not be decrypted")
-                        values.append(value)
-                    att_type, att_hours = values
+                    att_type, att_hours = (_attendance_cell(self, cell) for cell in cells[:2])
                     attendance_summary[att_type] = att_hours
 
         return {
@@ -509,7 +501,10 @@ def _normalise_attendance_label(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
 
 
-def _parse_attendance_count(value: Any) -> Optional[float]:
+def _parse_attendance_count(value: Any, label: str = "") -> Optional[float]:
+    # SPH appends incident and minute totals to the displayed lateness count.
+    if label == "verspätet":
+        value = re.sub(r"\s*\(\d+x,\s*insg\.\s*\d+\s*min\)\s*$", "", str(value))
     match = re.fullmatch(
         r"(\d+(?:[.,]\d+)?)\s*(?:Stunden?|Std\.?)?",
         str(value if value is not None else "").strip(),
@@ -521,6 +516,72 @@ def _parse_attendance_count(value: Any) -> Optional[float]:
     return int(number) if number.is_integer() else number
 
 
+def _attendance_cell(self, cell: Any) -> str:
+    from bs4 import BeautifulSoup
+
+    for encoded in cell.find_all("encoded"):
+        decrypted = self.cryptor.decrypt(encoded.get_text(strip=True))
+        encoded.replace_with(BeautifulSoup(decrypted, "html.parser"))
+    for hidden in cell.select(".hidden, [hidden]"):
+        hidden.decompose()
+    value = cell.get_text(" ", strip=True)
+    if "u2fsdgvkx1" in value.casefold():
+        raise ValueError("Attendance summary could not be decrypted")
+    return value
+
+
+def _overview_attendance(self, soup: Any) -> Dict[str, Any]:
+    """Use the cross-course table when available. Omitted rows fall back to sus_view."""
+    section = soup.find(id="anwesend")
+    if section is None:
+        return {}
+    # Some SPH pages put th directly inside thead without a tr.
+    headers = [_normalise_attendance_label(th.get_text(" ", strip=True))
+               for th in section.select("thead th")]
+    if headers[:2] != ["kurs", "lehrkraft"] or len(headers) < 3:
+        return {}
+    if not all(headers) or len(set(headers)) != len(headers):
+        return {}
+
+    courses = {}
+    seen = set()
+    for row in section.select("tbody > tr"):
+        cells = row.find_all("td", recursive=False)
+        if len(cells) != len(headers):
+            continue
+        link = cells[0].find("a", href=True)
+        if not link:
+            continue
+        course_id = parse_qs(urlparse(link["href"]).query).get("id", [""])[0]
+        if not course_id or course_id in seen:
+            courses.pop(course_id, None)
+            continue
+        seen.add(course_id)
+        summary = {}
+        try:
+            for label, cell in zip(headers[2:], cells[2:]):
+                value = _attendance_cell(self, cell)
+                # Blank columns belong to categories used only in other courses.
+                if value:
+                    if _parse_attendance_count(value, label) is None:
+                        raise ValueError("Invalid attendance count")
+                    summary[label] = value
+        except Exception:
+            # One unreadable row must not discard the other courses.
+            continue
+        if not summary:
+            continue
+        teacher = cells[1].find("span", title=True)
+        courses[course_id] = {
+            "success": True,
+            "course_name": link.get_text(" ", strip=True),
+            "teacher_short": teacher.get_text(" ", strip=True) if teacher else "",
+            "teacher_full": teacher["title"] if teacher else "",
+            "attendance_summary": summary,
+        }
+    return courses
+
+
 @observe("schulportal_hessen.applets.mein_unterricht.api.meinunterricht_get_attendance_overview")
 def meinunterricht_get_attendance_overview(self) -> Dict[str, Any]:
     """Combine native attendance summaries for all Mein Unterricht courses."""
@@ -528,7 +589,7 @@ def meinunterricht_get_attendance_overview(self) -> Dict[str, Any]:
         return {"success": False, "error": "Not logged in"}
 
     try:
-        overview = meinunterricht_get_overview(self)
+        overview = meinunterricht_get_overview(self, include_attendance=True)
         if not overview.get("success"):
             return overview
 
@@ -568,9 +629,11 @@ def meinunterricht_get_attendance_overview(self) -> Dict[str, Any]:
                 continue
             seen_course_ids.add(course_id)
 
-            course = meinunterricht_get_course(
-                self, course_id, decrypt_attendance=False
-            )
+            course = overview.get("attendance_by_id", {}).get(course_id)
+            if course is None:
+                course = meinunterricht_get_course(
+                    self, course_id, decrypt_attendance=False
+                )
             if not course.get("success"):
                 failed_course_count += 1
                 continue
@@ -584,7 +647,7 @@ def meinunterricht_get_attendance_overview(self) -> Dict[str, Any]:
             if isinstance(raw_summary, dict):
                 for raw_label, raw_count in raw_summary.items():
                     label = _normalise_attendance_label(raw_label)
-                    count = _parse_attendance_count(raw_count)
+                    count = _parse_attendance_count(raw_count, label)
                     if not label or "u2fsdgvkx1" in label:
                         parse_failed = True
                         continue
