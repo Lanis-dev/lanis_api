@@ -3667,6 +3667,60 @@ async def meinunterricht_attendance(
     return result
 
 
+@app.get("/meinunterricht/attendance/history")
+async def meinunterricht_attendance_history(
+    refresh: bool = False,
+    auth: AuthSession = Depends(client_dependency),
+) -> Dict[str, object]:
+    from schulportal_hessen.applets.mein_unterricht.history import needs_history, parse_history
+
+    path = "/meinunterricht/attendance/history"
+    if not refresh:
+        cached = await sessions.get_cached(auth.user_id, path)
+        if cached is not None:
+            return cached
+
+    overview = await meinunterricht_attendance(refresh=refresh, auth=auth)
+    if not overview.get("success"):
+        return overview
+    summaries = {c["course_id"]: c["attendance_summary"] for c in overview["courses"]}
+    if len(summaries) < overview["course_count"]:
+        # Empty and failed summaries are absent from the aggregate. Check those
+        # folders too, even if they have no recent activity.
+        folders = await run_in_threadpool(auth.client.meinunterricht_get_overview)
+        for folder in folders.get("courses", []):
+            summaries.setdefault(str(folder["book_id"]), {})
+
+    limit = asyncio.Semaphore(3)
+
+    async def read_course(course_id, summary):
+        if not needs_history(summary):
+            return [], False
+        async with limit:
+            params = _make_param_key({"course_id": course_id})
+            course = None if refresh else await sessions.get_cached(
+                auth.user_id, "/meinunterricht/course", params
+            )
+            if course is None:
+                course = await run_in_threadpool(auth.client.meinunterricht_get_course, course_id)
+            return parse_history(course_id, course, summary)
+
+    results = await asyncio.gather(*(read_course(k, v) for k, v in summaries.items()))
+    total = max(overview["course_count"], len(results))
+    incomplete = total - len(results) + sum(partial for _, partial in results)
+    entries = [entry for rows, _ in results for entry in rows]
+    entries.sort(key=lambda e: (e["date"], -(e["period_start"] or 0)), reverse=True)
+    result = {
+        "success": True,
+        "entries": entries,
+        "coverage": {"total_courses": total, "checked_courses": total - incomplete,
+                     "incomplete_courses": incomplete},
+    }
+    if not incomplete and total:
+        await sessions.set_cache(auth.user_id, path, result)
+    return result
+
+
 @app.get("/settings/class-links")
 async def get_class_link_settings(
     auth: AuthSession = Depends(client_dependency),

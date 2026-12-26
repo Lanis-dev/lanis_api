@@ -636,3 +636,53 @@ def test_timetable_exam_failure_keeps_lessons_and_allows_retry(monkeypatch):
         assert "exams_error" not in result
 
     asyncio.run(scenario())
+
+
+def test_attendance_history_selective_read_cache_and_retry(monkeypatch):
+    class Client:
+        calls = []
+
+        def meinunterricht_get_attendance_overview(self):
+            return {
+                "success": True,
+                "course_count": 3,
+                "courses": [
+                    {"course_id": "1", "attendance_summary": {"anwesend": 2}},
+                    {"course_id": "2", "attendance_summary": {"unentschuldigt": 1}},
+                ],
+            }
+
+        def meinunterricht_get_overview(self):
+            return {"success": True, "courses": [{"book_id": "3"}]}
+
+        def meinunterricht_get_course(self, course_id):
+            self.calls.append(course_id)
+            if len(self.calls) == 1:
+                return {"success": False}
+            return {"success": True, "entries": [{
+                "entry_id": "e", "date": "10.11.2026", "hours": "2. Stunde",
+                "attendance": "unentschuldigt" if course_id == "2" else "anwesend",
+            }]}
+
+    async def scenario():
+        client = Client()
+        auth = AuthSession(client=client, user_id="u", school_id="s", username="a")
+        manager = AuthManager()
+        monkeypatch.setattr(api_module, "sessions", manager)
+        read = api_module.meinunterricht_attendance_history
+        await manager.set_cache("u", "/meinunterricht/course", {
+            "success": True, "entries": [{"attendance": "anwesend"}],
+        }, api_module._make_param_key({"course_id": "3"}))
+        partial = await read(auth=auth)
+        assert partial["coverage"]["incomplete_courses"] == 1
+        assert client.calls == ["2"]
+        result = await read(auth=auth)
+        assert result["entries"][0]["status"] == "unexcused"
+        assert result["coverage"]["checked_courses"] == 3
+        assert await read(auth=auth) == result
+        assert client.calls == ["2", "2"]
+        assert await read(refresh=True, auth=auth) == result
+        assert sorted(client.calls[2:]) == ["2", "3"]
+        assert await manager.get_cached("other", "/meinunterricht/attendance/history") is None
+
+    asyncio.run(scenario())

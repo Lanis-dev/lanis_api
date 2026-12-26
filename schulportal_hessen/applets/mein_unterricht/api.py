@@ -330,12 +330,13 @@ def meinunterricht_get_course(
                 # Extract date and hours
                 date_cell = row.find("td")
                 if date_cell:
-                    date_text = date_cell.get_text(separator="\n")
-                    parts = date_text.split("\n")
-                    if len(parts) >= 1:
-                        entry["date"] = parts[0].strip()
-                    if len(parts) >= 2:
-                        entry["hours"] = parts[1].strip()
+                    # A whitespace node before SPH's empty date anchor shifts
+                    # the date into the period field when split on newlines.
+                    parts = list(date_cell.stripped_strings)
+                    if parts:
+                        entry["date"] = parts[0]
+                    if len(parts) > 1:
+                        entry["hours"] = " ".join(parts[1:])
 
                 # Extract topic (thema)
                 thema_tag = row.find("b")
