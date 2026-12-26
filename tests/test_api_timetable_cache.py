@@ -641,8 +641,10 @@ def test_timetable_exam_failure_keeps_lessons_and_allows_retry(monkeypatch):
 def test_attendance_history_selective_read_cache_and_retry(monkeypatch):
     class Client:
         calls = []
+        summary_calls = 0
 
         def meinunterricht_get_attendance_overview(self):
+            self.summary_calls += 1
             return {
                 "success": True,
                 "course_count": 3,
@@ -681,8 +683,12 @@ def test_attendance_history_selective_read_cache_and_retry(monkeypatch):
         assert result["coverage"]["checked_courses"] == 3
         assert await read(auth=auth) == result
         assert client.calls == ["2", "2"]
-        assert await read(refresh=True, auth=auth) == result
+        assert await read(refresh_courses=True, auth=auth) == result
+        assert client.summary_calls == 1
         assert sorted(client.calls[2:]) == ["2", "3"]
+        assert await read(refresh=True, auth=auth) == result
+        assert client.summary_calls == 2
+        assert sorted(client.calls[4:]) == ["2", "3"]
         assert await manager.get_cached("other", "/meinunterricht/attendance/history") is None
 
     asyncio.run(scenario())

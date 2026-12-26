@@ -3671,11 +3671,15 @@ async def meinunterricht_attendance(
 async def meinunterricht_attendance_history(
     refresh: bool = False,
     auth: AuthSession = Depends(client_dependency),
+    refresh_courses: bool = False,
 ) -> Dict[str, object]:
     from schulportal_hessen.applets.mein_unterricht.history import needs_history, parse_history
 
     path = "/meinunterricht/attendance/history"
-    if not refresh:
+    # The UI fetches the summary first for progressive rendering. It can
+    # then refresh just the lessons, keeping the existing full refresh API.
+    reload_lessons = refresh or refresh_courses
+    if not reload_lessons:
         cached = await sessions.get_cached(auth.user_id, path)
         if cached is not None:
             return cached
@@ -3698,7 +3702,7 @@ async def meinunterricht_attendance_history(
             return [], False
         async with limit:
             params = _make_param_key({"course_id": course_id})
-            course = None if refresh else await sessions.get_cached(
+            course = None if reload_lessons else await sessions.get_cached(
                 auth.user_id, "/meinunterricht/course", params
             )
             if course is None:
