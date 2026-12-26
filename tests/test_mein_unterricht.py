@@ -563,3 +563,47 @@ def test_history_distinguishes_lateness_and_missing_marks():
     rows[2]["attendance"] = "unknown"
     entries, partial = parse_history("42", course, {})
     assert partial and len(entries) == 1
+
+
+def test_observed_attendance_variants_and_coverage():
+    from schulportal_hessen.applets.mein_unterricht.history import needs_history, parse_history
+
+    def parse(mark, summary):
+        course = {"success": True, "entries": [
+            {"date": "01.12.2026", "hours": "3. - 4. Stunde", "attendance": mark}
+        ]}
+        return parse_history("42", course, summary)
+
+    for label in ["ohne arbeitsmittel anwesend", "ohne sportsachen teilnehmend",
+                  "verletzt anwesend", "verletzt anwesend mit attest", "unbekannt"]:
+        assert not needs_history({label: 2})
+        assert parse(label, {label: 2}) == ([], False)
+
+    for mark, label, status, missed in [
+        ("Entschuldigt durch Attest", "entschuldigt durch attest", "certified", 2),
+        ("Unentschuldbar (private)", "unentschuldbar", "unexcusable", 2),
+        ("Beurlaubt (private)", "beurlaubt", "leave", 2),
+        ("Andere schulische Veranstaltung (private (note))", "andere schulische veranstaltung", "event", 0),
+        ("tlw. andere schulische Veranstaltung", "tlw. andere schulische veranstaltung", "partial_event", 0),
+        ("Anwesenheitspflicht ausgesetzt (private)", "anwesenheitspflicht ausgesetzt", "suspended", 0),
+    ]:
+        entries, incomplete = parse(mark, {label: 2})
+        assert not incomplete and "private" not in str(entries)
+        assert (entries[0]["status"], entries[0]["hours"]) == (status, missed)
+
+    for label, status in [("verspätet", "late"), ("schuldlos verspätet", "excused_late"), ("früher gehend", "early")]:
+        mark = label + " (7 min)"
+        entries, incomplete = parse(mark, {label: 1})
+        assert not incomplete
+        assert (entries[0]["status"], entries[0]["hours"], entries[0]["minutes"]) == (status, 0, 7)
+        assert parse(mark, {label: 5})[1]
+    assert parse("Verspätet ( min)", {"verspätet": 1})[0][0]["minutes"] is None
+
+    for label, status in [("fehlend", "absent"), ("entschuldigt", "excused")]:
+        for mark, period in [(f"{label} (1 h), dann anwesend", 3), (f"anwesend, dann {label} (1 h)", 4)]:
+            entries, incomplete = parse(mark, {label: 1})
+            assert not incomplete
+            entry = entries[0]
+            assert entry["period_start"] == entry["period_end"] == period
+            assert entry["status"] == status and entry["hours"] == 1
+        assert parse(f"{label} (3 h), dann anwesend", {}) == ([], True)

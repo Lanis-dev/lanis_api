@@ -504,7 +504,7 @@ def _normalise_attendance_label(value: Any) -> str:
 
 def _parse_attendance_count(value: Any, label: str = "") -> Optional[float]:
     # SPH appends incident and minute totals to the displayed lateness count.
-    if label == "verspätet":
+    if label in {"verspätet", "schuldlos verspätet", "früher gehend"}:
         value = re.sub(r"\s*\(\d+x,\s*insg\.\s*\d+\s*min\)\s*$", "", str(value))
     match = re.fullmatch(
         r"(\d+(?:[.,]\d+)?)\s*(?:Stunden?|Std\.?)?",
