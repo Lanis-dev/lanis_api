@@ -113,8 +113,9 @@ def parse_history(course_id, course, summary):
             continue
         seen.add(key)
         duration = end - start + 1 if start else None
-        # Timed marks are incidents, not missed lesson periods.
-        covered[label] += 1 if label in TIMED else duration or 0
+        # SPH's leading count is affected periods, even for timed marks.
+        # A double lesson can show "2 (1x, insg. 5 min)" for one arrival.
+        covered[label] += duration or 0
         entries.append(
             {
                 "entry_id": row.get("entry_id"),

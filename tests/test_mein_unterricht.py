@@ -593,11 +593,11 @@ def test_observed_attendance_variants_and_coverage():
 
     for label, status in [("verspätet", "late"), ("schuldlos verspätet", "excused_late"), ("früher gehend", "early")]:
         mark = label + " (7 min)"
-        entries, incomplete = parse(mark, {label: 1})
+        entries, incomplete = parse(mark, {label: 2})
         assert not incomplete
         assert (entries[0]["status"], entries[0]["hours"], entries[0]["minutes"]) == (status, 0, 7)
         assert parse(mark, {label: 5})[1]
-    assert parse("Verspätet ( min)", {"verspätet": 1})[0][0]["minutes"] is None
+    assert parse("Verspätet ( min)", {"verspätet": 2})[0][0]["minutes"] is None
 
     for label, status in [("fehlend", "absent"), ("entschuldigt", "excused")]:
         for mark, period in [(f"{label} (1 h), dann anwesend", 3), (f"anwesend, dann {label} (1 h)", 4)]:
@@ -607,3 +607,21 @@ def test_observed_attendance_variants_and_coverage():
             assert entry["period_start"] == entry["period_end"] == period
             assert entry["status"] == status and entry["hours"] == 1
         assert parse(f"{label} (3 h), dann anwesend", {}) == ([], True)
+
+
+def test_one_late_arrival_in_a_double_lesson_covers_two_periods():
+    from schulportal_hessen.applets.mein_unterricht.history import parse_history
+
+    summary = mein_unterricht_api.normalize_attendance_summary(
+        {"Verspätet": "2 (1x, insg. 5 min)"}
+    )
+    course = {"success": True, "entries": [{
+        "date": "02.11.2026", "hours": "3. - 4. Stunde", "attendance": "Verspätet (5 min)"
+    }]}
+    entries, incomplete = parse_history("42", course, summary)
+    assert not incomplete
+    assert len(entries) == 1
+    assert entries[0]["hours"] == 0
+    assert entries[0]["minutes"] == 5
+    course["entries"][0]["hours"] = "3. Stunde"
+    assert parse_history("42", course, summary)[1]
