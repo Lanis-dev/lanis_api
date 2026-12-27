@@ -43,6 +43,12 @@ async def initialize() -> None:
         )
         async with db.execute('PRAGMA table_info(feedback_reports)') as cursor:
             columns = {row[1] for row in await cursor.fetchall()}
+        if 'survey' not in columns:
+            await db.execute("ALTER TABLE feedback_reports ADD COLUMN survey TEXT")
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_feedback_survey "
+            "ON feedback_reports(submitter_user_id, survey) WHERE survey IS NOT NULL"
+        )
         if 'support_context' not in columns:
             await db.execute("ALTER TABLE feedback_reports ADD COLUMN support_context TEXT")
         await db.execute(
@@ -62,6 +68,15 @@ def _row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
     return result
 
 
+async def survey_completed(user_id: str) -> bool:
+    async with aiosqlite.connect(str(DB_PATH)) as db:
+        async with db.execute(
+            "SELECT 1 FROM feedback_reports WHERE submitter_user_id = ? AND survey = 'experience-v1'",
+            (user_id,),
+        ) as cursor:
+            return await cursor.fetchone() is not None
+
+
 async def create_feedback(
     *,
     category: str,
@@ -69,6 +84,7 @@ async def create_feedback(
     details: str,
     page: str | None,
     submitter_user_id: str,
+    survey: str | None = None,
     support_context: dict | None = None,
 ) -> dict[str, Any]:
     await initialize()
@@ -83,16 +99,16 @@ async def create_feedback(
             (submitter_user_id, cutoff),
         ) as cursor:
             count = int((await cursor.fetchone())[0])
-        if count >= MAX_SUBMISSIONS_PER_HOUR:
+        if survey is None and count >= MAX_SUBMISSIONS_PER_HOUR:
             await db.rollback()
             raise FeedbackRateLimitError
         cursor = await db.execute(
             """
             INSERT INTO feedback_reports (
-                category, title, details, page, submitter_user_id, created_at, support_context
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                category, title, details, page, submitter_user_id, created_at, support_context, survey
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (category, title, details, page, submitter_user_id, created_at.isoformat(), json.dumps(support_context) if support_context else None),
+            (category, title, details, page, submitter_user_id, created_at.isoformat(), json.dumps(support_context) if support_context else None, survey),
         )
         report_id = cursor.lastrowid
         await db.commit()
