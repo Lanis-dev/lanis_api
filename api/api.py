@@ -4393,7 +4393,7 @@ def _rewrite_location(location: str, target_host: str, proxy_prefix: str) -> str
     return location
 
 
-async def _portal_app_url(client, app_name: str):
+async def _portal_app_url(client, app_name: str, *, detect_expiry: bool = False):
     # Read the portal catalog without resolving every external app's redirects.
     # Resolution can fail or consume one-time authentication URLs before launch.
     try:
@@ -4401,6 +4401,10 @@ async def _portal_app_url(client, app_name: str):
     except Exception as error:
         raise HTTPException(status_code=502, detail="Could not load portal apps") from error
     if not catalog.get("success"):
+        if detect_expiry and (catalog.get("error_kind") == "authentication"
+                              or getattr(client.session, "upstream_expired", False)):
+            from api.app_launch import ExpiredLaunchSession
+            raise ExpiredLaunchSession("Portal sign-in expired")
         raise HTTPException(status_code=502, detail="Could not load portal apps")
     entries = catalog.get("data", {}).get("entrys", [])
     module = next(
@@ -4438,15 +4442,25 @@ async def android_app_launch(
     if request.headers.get("origin") != "https://localhost":
         raise HTTPException(status_code=403, detail="This launch is for the Android app")
     session_data = await client_dependency(request, x_session_token)
-    module, portal_url = await _portal_app_url(session_data.client, payload.name)
-
     from fastapi.responses import JSONResponse
-    from api.app_launch import android_launch_session
+    from api.app_launch import ExpiredLaunchSession, android_launch_session, check_android_sso
 
-    try:
-        launch = android_launch_session(session_data.client, portal_url)
-    except ValueError as error:
-        raise HTTPException(status_code=502, detail="Could not start app login") from error
+    client = session_data.client
+    for attempt in range(2):
+        try:
+            module, portal_url = await _portal_app_url(client, payload.name, detect_expiry=True)
+            launch = android_launch_session(client, portal_url)
+            await run_in_threadpool(check_android_sso, launch, session_data.school_id)
+            break
+        except ExpiredLaunchSession as error:
+            if attempt:
+                raise HTTPException(status_code=502, detail="Could not renew app login") from error
+            # Reuse the per-account restore lock and never evict a newer client.
+            await sessions.invalidate_schulportal_client(session_data.user_id, client)
+            restored = await sessions._get_or_create_schulportal_client(session_data.user_id)
+            client = restored.client
+        except (ValueError, http_requests.RequestException) as error:
+            raise HTTPException(status_code=502, detail="Could not start app login") from error
 
     await _record_app_launch(session_data, str(module.get("Name") or payload.name))
     return JSONResponse(launch, headers={
