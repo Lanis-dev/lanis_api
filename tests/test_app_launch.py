@@ -146,6 +146,7 @@ def test_android_route_requires_app_origin_and_returns_uncached_json(monkeypatch
         {"Name": "bettermarks", "link": "index.php?a=f&e=t108-1"},
     ]}})
     client.session.get = Mock(side_effect=AssertionError("OAuth must run in WebView"))
+    monkeypatch.setattr("api.app_launch.check_android_sso", Mock())
     session = SimpleNamespace(client=client, school_id="test", username="test")
     auth = AsyncMock(return_value=session)
     metrics = AsyncMock()
@@ -166,3 +167,88 @@ def test_android_route_requires_app_origin_and_returns_uncached_json(monkeypatch
     assert result.headers["referrer-policy"] == "no-referrer"
     assert json.loads(result.body)["url"] == "https://start.schulportal.hessen.de/index.php?a=f&e=t108-1"
     client.session.get.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["sid", "SPH-Session"])
+def test_android_requires_both_portal_and_sso(missing):
+    from api.app_launch import ExpiredLaunchSession, android_launch_session
+
+    client = make_android_client()
+    for cookie in list(client.session.cookies):
+        if cookie.name == missing:
+            client.session.cookies.clear(cookie.domain, cookie.path, cookie.name)
+    with pytest.raises(ExpiredLaunchSession):
+        android_launch_session(client, "https://start.schulportal.hessen.de/")
+
+
+@pytest.mark.parametrize("scenario", ["expired", "missing", "catalog", "still_expired", "outage", "maintenance"])
+def test_android_rechecks_sso_and_restores_at_most_once(monkeypatch, scenario):
+    import asyncio
+    import json
+    from unittest.mock import AsyncMock
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from requests import Response
+    import api.api as routes
+
+    def portal(name):
+        client = make_android_client()
+        client.BASE_START_URL = "https://start.schulportal.hessen.de"
+        client.get_apps = Mock(return_value={"success": True, "data": {"entrys": [
+            {"Name": "bettermarks", "link": name},
+        ]}})
+        for cookie in client.session.cookies:
+            if cookie.name == "SPH-Session":
+                cookie.value = name
+        return client
+
+    old, new = portal("old"), portal("new")
+    if scenario == "missing":
+        old.session.cookies.clear(".hessen.de", "/", "SPH-Session")
+    if scenario == "catalog":
+        old.get_apps.return_value = {"success": False, "error_kind": "authentication"}
+
+    def probe(url, *, params, cookies, allow_redirects, timeout, stream):
+        assert url == "https://login.schulportal.hessen.de/"
+        assert not allow_redirects and params == {"i": "1234"}
+        assert set(cookies) == {"SPH-Session", "sph-login-upstream"}
+        r = Response()
+        r._content = b'<input type="password">'
+        r._content_consumed = True
+        r.status_code = 200
+        if scenario == "outage":
+            r.status_code = 503
+        elif scenario == "maintenance":
+            r._content = b"Maintenance"
+        elif cookies["SPH-Session"] == "new" and scenario != "still_expired":
+            r.status_code = 302
+            r.headers["Location"] = "https://connect.schulportal.hessen.de/"
+        return r
+
+    monkeypatch.setattr("api.app_launch.requests.get", probe)
+    auth = routes.AuthSession(old, "1234:test", "1234", "test")
+    monkeypatch.setattr(routes, "client_dependency", AsyncMock(return_value=auth))
+    invalidate = AsyncMock()
+    restore = AsyncMock(return_value=SimpleNamespace(client=new))
+    monkeypatch.setattr(routes.sessions, "invalidate_schulportal_client", invalidate)
+    monkeypatch.setattr(routes.sessions, "_get_or_create_schulportal_client", restore)
+    metrics = AsyncMock()
+    monkeypatch.setattr(routes.user_metrics_db, "record_module_open", metrics)
+    request = Request({"type": "http", "headers": [(b"origin", b"https://localhost")]})
+    call = routes.android_app_launch(routes.AndroidAppLaunchRequest(name="bettermarks"), request, "test")
+    if scenario in ("outage", "maintenance", "still_expired"):
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(call)
+        assert error.value.status_code == 502
+        metrics.assert_not_awaited()
+    else:
+        data = json.loads(asyncio.run(call).body)
+        assert data["url"].endswith("/new")
+        assert next(c["value"] for c in data["cookies"] if c["name"] == "SPH-Session") == "new"
+        metrics.assert_awaited_once()
+    if scenario in ("outage", "maintenance"):
+        invalidate.assert_not_awaited()
+        restore.assert_not_awaited()
+    else:
+        invalidate.assert_awaited_once_with(auth.user_id, old)
+        restore.assert_awaited_once_with(auth.user_id)
